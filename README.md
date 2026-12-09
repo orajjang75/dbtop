@@ -1,0 +1,213 @@
+# pgtop
+
+**PostgreSQL 18 이상**을 위한 `top` 스타일 모니터링 도구입니다. 한 화면에서 제자리 갱신되며, bash 스크립트 하나로 되어 있습니다.
+위쪽 요약으로 "지금 이상이 있는지"를, 아래쪽 목록으로 "누가 원인인지"를 바로 판단할 수 있습니다.
+
+- 파일 하나: [`pgtop.sh`](pgtop.sh). bash와 `psql`만 있으면 되고 따로 설치할 것이 없습니다.
+- **DB 서버 로컬에서** 실행합니다 (`/proc`, `df`, 데이터 디렉터리를 직접 읽습니다).
+- **조회 전용**입니다. 세션을 cancel/terminate 하지 않으며 DB를 변경하지 않습니다.
+
+```
+pgtop  db01:5432/mydb  PG 18.1 (primary)  up 23d 04:11   09:50:12   [5s]  READ-ONLY
+Host : cpu 42% (usr 30 sys 8 iow 4%)  load 6.1/5.8/5.2 (16c)  mem 71% (avail 37G/128G)  swap 0%
+Disk : data /pgdata 62% 310G/500G   wal /pgwal 74%! 37G/50G +1.2G/h   arch /pgarch 81%! ready 12 fail 0
+Sess : db 142 (inst 180/500 36%)  act 12  idle 118  idle-tx 9!  wait 3!  oldest xact 00:12:41!
+Xact : commit 1,284/s  rollback 3/s  deadlock 0  temp 12M/s  conflict 0
+Tuple: ret 182k/s  fetch 9.1k/s  ins 420/s  upd 380/s  del 12/s
+I/O  : hit 99.21%  read 6.3M/s avg 0.42ms  write 2.1M/s  WAL 4.2M/s  ckpt(5m) timed 1 req 0
+Repl : stby1 streaming 0.3s/2.0M   stby2 catchup 41s!/9.0M   xid age 312M (15%)
+ALERT: wal fs 74% | arch fs 81% | idle-in-tx 9 | blocked 3 | stby2 lag 41s
+--[1:Sessions] 2:Locks 3:Tables 4:Repl/WAL 5:TopSQL 6:Size/Disk ------- sort: xact_age desc ----
+   PID USER     APP      CLIENT      STATE    WAIT                 XACT      QRY BLKBY  QUERY
+  4123 app      api      10.0.1.21   active   Lock:tuple          02:11    02:10 3988   UPDATE orders SET st
+  3988 app      batch    10.0.1.30   idle-tx  Client:Read         12:41    12:40 -      SELECT * FROM orders
+q:quit 1-6:view s/S:sort f:filter v:query i:idle(off) +/-:intv p:pause t:compact h:help
+```
+
+수치 옆 `!`는 WARN(노랑), `!!`는 CRIT(빨강)입니다. batch 모드에서는 색 없이 `!` / `!!`만 표시합니다.
+
+## 요구 사항
+
+| | |
+|---|---|
+| 서버 | PostgreSQL **18 이상**만 지원 (시작 시 점검하며, 버전 분기 코드는 없습니다) |
+| 실행 위치 | DB 서버에서 **postgres OS 계정**으로 실행하는 것을 권장합니다. data 디렉터리가 0700이라 다른 계정은 `pg_wal` 심볼릭 링크를 따라갈 수 없으므로, 그 경우 `-w`로 직접 지정합니다 |
+| OS | Linux (`/proc/stat`, `/proc/meminfo`, `/proc/loadavg` 사용) |
+| 쉘 | bash **4.3 이상** (RHEL/Rocky/Alma 8은 4.4). bash 5 미만에는 `EPOCHREALTIME`이 없어 시간 정밀도가 1초 단위로 떨어집니다 |
+| 도구 | `psql`(18 클라이언트 권장), `df`, `awk`, `sort`, `tput`, `less`, `nproc`, `readlink` |
+| DB 권한 | `pg_monitor` role 멤버 또는 superuser |
+| `pg_stat_statements` | 선택 사항. 없으면 TopSQL 뷰에 안내 문구만 표시합니다 |
+
+권장 터미널 크기는 100x30 이상입니다.
+
+## 빠른 시작
+
+```bash
+sudo -iu postgres
+./pgtop.sh -d mydb -a /pgarch          # 대화형
+./pgtop.sh -b -n 3 -i 5 > out.txt      # batch: 3회 출력, 일반 텍스트
+./pgtop.sh --help
+```
+
+기본 접속은 unix socket입니다. 원격은 지원하지 않습니다. `-h`에는 socket 디렉터리 또는 `localhost`만 쓸 수 있고,
+data 디렉터리가 이 서버에 없으면 시작 시 "not a local database" 오류로 종료합니다.
+
+## 옵션
+
+```
+pgtop.sh [-d db] [-U user] [-p port] [-h socket_dir]
+         [-i interval] [-a archive_dir] [-w wal_dir]
+         [-l log_file] [-b -n count] [--help]
+```
+
+| 옵션 | 기본값 | 설명 |
+|---|---|---|
+| `-d` | `$PGDATABASE` 또는 `postgres` | 대상 DB (DB 하나만 모니터링합니다) |
+| `-U` | `$PGUSER` 또는 `postgres` | 접속 사용자 |
+| `-p` | `$PGPORT` 또는 `5432` | 포트 |
+| `-h` | unix socket | socket 디렉터리 또는 `localhost`만 허용 |
+| `-i` | `5` | 갱신 주기(초, 1-60). 실행 중 `+` / `-`로 조정 |
+| `-a` | 없음 | 아카이브 디렉터리. **지정을 권장**하며, 없으면 `arch` 파일시스템은 `n/a`로 표시 |
+| `-w` | `readlink -f $DATA_DIR/pg_wal` | WAL 디렉터리. postgres OS 계정이 아니면 직접 지정 |
+| `-l` | `~/.pgtop/pgtop.log` | 경고 로그 파일 |
+| `-b` | off | batch 모드 (색상·커서 제어 없음) |
+| `-n` | `1` | batch 모드에서 출력할 횟수 |
+
+비밀번호는 묻지 않습니다(`psql -w`). `~/.pgpass`나 peer/trust 인증을 사용하세요.
+
+## 단축키
+
+| 키 | 기능 |
+|---|---|
+| `1`-`6` | 뷰 전환: Sessions, Locks, Tables, Repl/WAL, TopSQL, Size/Disk |
+| `s` / `S` | 정렬 컬럼 순환 / 방향 반전 (Sessions, Tables, TopSQL) |
+| `f` | 필터 (Sessions: user/app/state 부분 일치, Tables: 이름 부분 일치). 빈 입력이면 해제 |
+| `v` | PID를 입력하면 해당 세션의 전체 쿼리를 `less`로 표시 (닫으면 pgtop으로 복귀) |
+| `i` | idle 세션 표시/숨김 (Sessions 뷰) |
+| `+` / `-` | 갱신 주기 증가 / 감소 |
+| `p` | 일시정지 / 재개 |
+| `t` | compact 모드 (요약 3줄) |
+| `h` | 도움말 |
+| `q` | 종료 |
+
+키를 눌러도 화면 전체 쿼리를 다시 돌리지 않고 갱신 타이머는 계속 흐릅니다. 뷰·정렬·필터 변경은 즉시 다시 그리며,
+뷰를 전환하면 해당 뷰의 쿼리만 한 번 실행합니다.
+
+## 요약 줄
+
+| 줄 | 내용 |
+|---|---|
+| 헤더 | host:port/db, 서버 버전, primary/standby, 가동 시간, 현재 시각, 주기, 상태 플래그(`DISCONNECTED`, `PAUSED`, `LOG ERR`, `READ-ONLY`) |
+| Host | CPU(usr/sys/iowait), load와 코어 수, 메모리(`1 - MemAvailable/MemTotal`), swap. `/proc`만 읽습니다 |
+| Disk | `data`, `wal`, `arch` 사용률(`df -P -B1`), WAL 시간당 증가량, 가득 차기까지 남은 시간, `.ready` 파일 수와 최근 아카이브 실패 수. `data`와 같은 파일시스템이면 `wal (=data)`처럼 한 번만 표시 |
+| Sess | 현재 DB의 세션(active/idle/idle-in-tx/lock 대기), 인스턴스 연결 수 대비 허용치, 가장 오래된 트랜잭션 |
+| Xact / Tuple | `pg_stat_database`(현재 DB)의 초당 delta |
+| I/O | 구간 캐시 적중률, 읽기/쓰기 처리량과 평균 읽기 시간(`pg_stat_io`, `track_io_timing` 필요), WAL 속도, 최근 5분간 checkpoint |
+| Repl | primary는 standby별 상태와 replay lag/뒤처진 바이트, standby는 수신 상태와 lag. xid age(2^31 대비) |
+| ALERT | 임계치를 넘은 항목만 표시, 없으면 `OK` |
+
+첫 주기는 delta 기준값만 수집하므로 초당 값은 `--`로 표시됩니다. 카운터가 줄어든 경우(통계 리셋, 재시작)도 그 주기는
+`--`입니다. pgtop 자신의 세션은 모든 목록과 집계에서 제외됩니다.
+
+## 뷰
+
+1. **Sessions** (기본): PID, user, DB, app, client, state, wait event, XACT 경과, QRY 경과, `BLKBY`(첫 블로커, 여러 개면 `3988+2`), 쿼리. idle 세션은 기본 숨김입니다.
+2. **Locks**: `pg_blocking_pids` 기반 재귀 블로킹 트리. 최상위 블로커부터 대기자를 들여써서 표시합니다 (state, 트랜잭션 경과, 대기 중인 락, relation, 쿼리).
+3. **Tables**: `pg_stat_user_tables`의 dead 비율, 마지막 vacuum/analyze, 누적 vacuum 시간. 진행 중인 vacuum은 진행률과 함께 맨 위에 표시합니다.
+4. **Repl/WAL**: standby별 sent/write/flush/replay LSN과 lag, replication slot(active, `wal_status`, 보존 WAL), `pg_stat_wal`, `pg_stat_archiver`.
+5. **TopSQL**: 현재 DB의 `pg_stat_statements`를 `(userid, queryid)`별 **직전 구간 delta**로 보여줍니다 (calls, 시간, 평균, rows, `shared_blks_read`). 뷰에 들어온 뒤 첫 샘플은 기준값입니다. pgtop 자신의 쿼리는 `/* pgtop */` 표식으로 구분해 제외합니다.
+6. **Size/Disk**: DB 크기, 테이블스페이스(위치와 파일시스템 사용률), 큰 테이블·인덱스 상위. 30초에 한 번만 조회합니다.
+
+지금 보고 있는 뷰의 쿼리만 실행합니다. 디렉터리를 스캔하는 쿼리(`pg_ls_waldir()`, 테이블스페이스 위치, dead 비율이 가장 나쁜
+테이블)는 30초에 한 번 실행합니다.
+
+## 경고
+
+기본값은 `~/.pgtoprc`로 바꿀 수 있습니다(아래). `!` = WARN, `!!` = CRIT.
+
+| 키 | 항목 | WARN | CRIT |
+|---|---|---|---|
+| `FS_WARN` / `FS_CRIT` | 파일시스템 사용률 (data, wal, arch, tablespace) | 70% | 85% |
+| `FS_ETA_WARN` / `FS_ETA_CRIT` | 가득 차기까지 남은 시간(최근 5분 증가 속도 기준), 시간 단위 | 24 | 3 |
+| `CPU_WARN` / `CPU_CRIT` | CPU | 80% | 95% |
+| `IOWAIT_WARN` / `IOWAIT_CRIT` | iowait | 20% | 40% |
+| `MEM_WARN` / `MEM_CRIT` | 메모리 | 90% | 95% |
+| - | 최근 5분 안에 swap 사용량 증가 | 증가 시 | - |
+| - | 1분 load가 코어 수 초과 | 초과 시 | - |
+| `CONN_WARN` / `CONN_CRIT` | 연결 수 / 허용치 | 80% | 90% |
+| `IDLETX_WARN` | idle in transaction 세션 수 | 5 | - |
+| `XACT_AGE_WARN` / `XACT_AGE_CRIT` | 가장 오래된 트랜잭션(초) | 300 | 1800 |
+| - | lock 대기 중인 세션 | 1개 이상 | - |
+| `REPL_LAG_WARN` / `REPL_LAG_CRIT` | replay lag(초) | 30 | 300 |
+| - | 비활성 replication slot / `wal_status = lost` | 있으면 | lost |
+| `ARCH_READY_WARN` | `.ready` 파일 수 | 50 | - |
+| - | 최근 5분간 아카이브 실패 | - | 있으면 |
+| - | 최근 5분간 요청 checkpoint | 있으면 | - |
+| `DEAD_RATIO_WARN` / `DEAD_RATIO_CRIT` | 테이블 dead 비율 (튜플 1000개 초과 테이블만) | 20% | 50% |
+| `XID_AGE_WARN` / `XID_AGE_CRIT` | xid age (2^31 대비) | 50% | 75% |
+
+standby에서는 수신을 모두 따라잡은 상태면 replay lag를 0으로 표시합니다. 한가한 primary에서 오경고가 나지 않게 하기 위해서입니다.
+
+### 로그
+
+경고는 **상태가 바뀔 때만** 기록하므로, 같은 문제가 계속되어도 로그가 쌓이지 않습니다.
+
+```
+2026-12-09 09:50:12 [RAISE] WARN wal_fs 74%
+2026-12-09 09:55:40 [RAISE] CRIT wal_fs 88%
+2026-12-09 10:05:40 [LOWER] WARN wal_fs 80%
+2026-12-09 10:15:02 [CLEAR] wal_fs 68%
+```
+
+`RAISE`는 WARN에서 CRIT으로의 상승도 포함합니다. `LOWER`는 레벨이 내려갔지만 아직 경고 상태라는 뜻입니다. 시작/종료 시에는
+`[INFO]` 한 줄을 남깁니다. 로그 디렉터리가 없으면 만들고, 쓸 수 없으면 헤더에 `LOG ERR`을 표시한 채 계속 실행합니다.
+
+## 설정 파일
+
+`~/.pgtoprc`에 `KEY=VALUE` 형식으로 한 줄씩 적습니다 ([`pgtoprc.example`](pgtoprc.example) 참고). 이 파일은 **source 하지
+않습니다**. 한 줄씩 파싱해서 허용된 키만 반영하므로 명령 치환 등은 실행되지 않습니다. 알 수 없는 키나 잘못된 값은 경고를
+출력하고 무시합니다.
+
+허용 키: 위의 임계치 키, `INTERVAL`, `DB_NAME`, `DB_USER`, `DB_PORT`, `DB_HOST`, `ARCHIVE_DIR`, `WAL_DIR`, `LOG_FILE`.
+
+우선순위: **명령행 > 환경 변수(`PGDATABASE`, `PGUSER`, `PGPORT`, `PGHOST`) > `~/.pgtoprc` > 기본값**.
+
+## batch 모드
+
+`-b`는 헤더, 요약, 경고 줄, Sessions 뷰 상위 20행을 색상·커서 제어 없이 출력합니다. 첫 주기는 기준값 수집만 하고 출력하지
+않으므로, `-b -n 1`도 한 주기를 기다린 뒤 1회 출력하고 `-b -n 3`은 3회 출력합니다.
+
+## 안전장치
+
+- 모든 세션은 `default_transaction_read_only=on`, `statement_timeout=5000`, `lock_timeout=1000`, `application_name=pgtop`으로 실행됩니다.
+- 트랜잭션을 열지 않습니다(autocommit). 트랜잭션 안에서는 통계 스냅샷이 캐시되어 값이 갱신되지 않기 때문입니다.
+- 상주 `psql` 연결 하나(bash `coproc`)를 모든 쿼리에 재사용하며, 한 주기의 쿼리는 한 번의 왕복으로 보냅니다. 연결이 끊기거나 응답이 없으면 헤더에 `DISCONNECTED`를 표시하고 다음 주기에 재연결합니다. 재연결 직후 한 주기는 delta가 `--`입니다.
+- 종료, Ctrl+C, `SIGTERM`, 터미널 닫힘에서 터미널(대체 화면, 커서)을 복구하고 `psql` 프로세스를 정리합니다.
+- 터미널 크기를 바꾸면 즉시 다시 그립니다. 글자 폭은 색상을 입히기 전에 자르며, 쿼리 텍스트의 비 ASCII 문자는 `?`로 표시해 2칸 폭 문자가 화면을 깨지 않게 합니다.
+
+## 테스트
+
+시나리오 스크립트는 [`tests/`](tests/)에 있습니다. DB 서버에서 postgres OS 계정으로 실행하며, 테스트용 DB를 따로 씁니다
+(`createdb pgtop_test` 후 다른 터미널에서 `pgtop.sh -d pgtop_test` 실행).
+
+| 스크립트 | 동작 | 기대 결과 |
+|---|---|---|
+| `scenario1_load.sh` | `pgbench` 부하 | commit/s, tuple/s, I/O 수치가 움직임 |
+| `scenario2_idle_tx.sh` | 6개 세션을 idle in transaction으로 유지 | `idle-in-tx` RAISE 후 CLEAR |
+| `scenario3_blocking.sh` | A가 행을 잡고, B는 A를, C는 B를 대기 | `blocked` 경고, `BLKBY`, Locks 뷰 3단계 트리 |
+| `scenario4_fs.sh <dir> <pct>` | 작은 파일시스템을 채움 | `arch fs` 70%에서 WARN, 85%에서 CRIT |
+| `scenario5_dead_tuple.sh` | autovacuum을 끄고 대량 UPDATE | Tables 뷰 dead 비율 경고 |
+| `scenario6_reconnect.sh` | `pg_ctl restart` | `DISCONNECTED` 후 자동 재연결 |
+| `test_batch_rc.sh` | batch 출력과 `~/.pgtoprc` | `ALL PASSED` 출력 |
+
+코드는 `shellcheck` 경고 0개를 유지합니다.
+
+```bash
+shellcheck -x pgtop.sh tests/*.sh
+```
+
+## 한계
+
+- PostgreSQL 18 이상, 로컬 전용, 한 번에 DB 하나, Linux 전용입니다.
+- `pg_stat_statements`는 세션을 구분할 수 없어서, pgtop 자신의 쿼리는 `/* pgtop */` 표식 주석으로 알아봅니다. pgtop이 처음 실행되기 전에 이미 쌓인 통계(정규화된 텍스트가 같은 것)는 원래 텍스트를 유지하므로 제외되지 않습니다.
+- Sessions 뷰는 현재 DB의 `client backend` 세션만 보여줍니다.

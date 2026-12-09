@@ -1,0 +1,35 @@
+# ~/.pgtoprc example - one KEY=VALUE per line. Only allowed keys are applied and the file is never sourced (no command substitution is executed).
+# Precedence: command-line options > environment (PGDATABASE, PGUSER, PGPORT, PGHOST) > this file > defaults
+
+# Connection / behaviour (can be overridden on the command line)
+#DB_NAME=mydb
+#DB_USER=postgres
+#DB_PORT=5432
+#INTERVAL=5
+#ARCHIVE_DIR=/pgarch
+#WAL_DIR=/pgwal
+#LOG_FILE=/var/tmp/pgtop.log
+
+# Thresholds (WARN / CRIT)
+FS_WARN=70            # filesystem usage % (data/wal/arch/tablespace)
+FS_CRIT=85
+FS_ETA_WARN=24        # time until full (hours)
+FS_ETA_CRIT=3
+CPU_WARN=80
+CPU_CRIT=95
+IOWAIT_WARN=20
+IOWAIT_CRIT=40
+MEM_WARN=90
+MEM_CRIT=95
+CONN_WARN=80          # connections / allowed %
+CONN_CRIT=90
+IDLETX_WARN=5         # number of idle in transaction sessions
+XACT_AGE_WARN=300     # oldest transaction (seconds)
+XACT_AGE_CRIT=1800
+REPL_LAG_WARN=30      # replay lag (seconds)
+REPL_LAG_CRIT=300
+ARCH_READY_WARN=50    # number of archive .ready files
+DEAD_RATIO_WARN=20    # table dead ratio % (n_live+n_dead > 1000)
+DEAD_RATIO_CRIT=50
+XID_AGE_WARN=50       # xid age (% of 2^31)
+XID_AGE_CRIT=75

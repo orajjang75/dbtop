@@ -1,0 +1,5 @@
+# Shell scripts and the rc example must always use LF line endings;
+# CRLF (e.g. from core.autocrlf on Windows) breaks bash with "\r: command not found".
+*.sh            text eol=lf
+pgtoprc.example text eol=lf
+*.md            text eol=lf
