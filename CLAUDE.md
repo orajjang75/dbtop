@@ -14,7 +14,7 @@
 
 | 항목 | 결정 |
 |---|---|
-| 지원 버전 | **PostgreSQL 18 이상만**. 시작 시 `server_version_num < 180000`이면 에러 메시지 후 종료. 버전 분기 코드 작성 금지 |
+| 지원 버전 | **PostgreSQL 17 이상**. 시작 시 `server_version_num < 170000`이면 에러 메시지 후 종료. 버전 분기는 17과 18의 카탈로그 차이를 처리하는 `set_version_sql` 한 곳에만 둔다 |
 | 실행 위치 | **DB 서버 로컬에서만** 실행. 원격 지원·SSH 기능 없음 |
 | 대상 DB | **DB 하나만** (접속한 DB = `current_database()`) |
 | 권한 | **조회 전용**. cancel/terminate 등 DB를 변경하는 기능 없음 |
@@ -24,7 +24,7 @@
 ## 3. 실행 환경과 옵션
 
 ### 3.1 요구 사항
-- bash 4.3 이상 (연관 배열, `coproc` 사용), psql 18 클라이언트, `df`, `tput`, `less`
+- bash 4.3 이상 (연관 배열, `coproc` 사용), psql 17 이상 클라이언트, `df`, `tput`, `less`
 - 권장 실행 계정: **postgres OS 계정** (data 디렉터리가 0700이라 다른 계정은 `pg_wal` 심볼릭 링크를 따라갈 수 없음)
 - DB 권한: `pg_monitor` role 멤버 또는 superuser
 
@@ -68,7 +68,7 @@ pgtop 자신의 세션(`pg_backend_pid()`)은 모든 목록·집계에서 제외
 
 1. bash 버전 ≥ 4.3, `psql` 존재
 2. DB 접속 성공
-3. `server_version_num ≥ 180000`
+3. `server_version_num ≥ 170000`
 4. **로컬 DB 확인**: `SHOW data_directory`로 얻은 경로가 이 서버에 존재해야 함. `postmaster.pid`를 읽을 수 있으면 4번째 줄(port)이 `SHOW port`와 일치하는지도 확인. 불일치 시 "로컬 DB가 아닙니다" 후 종료
 5. 경고만 (종료 안 함):
    - `pg_monitor` 멤버도 superuser도 아니면 → 다른 세션 쿼리가 안 보일 수 있음
@@ -113,7 +113,7 @@ q:quit 1-6:view s:sort f:filter i:idle +/-:interval p:pause v:query t:compact h:
 
 ## 6. 요약 영역 지표 정의
 
-> PG 18 카탈로그 컬럼명은 구현 전 반드시 `\d+ <view>`로 실제 서버에서 확인한다.
+> PG 17/18 카탈로그 컬럼명은 구현 전 반드시 `\d+ <view>`로 실제 서버에서 확인한다.
 
 ### 6.1 Host 줄 (OS)
 
@@ -175,6 +175,8 @@ WHERE datname = current_database()
 
 `track_io_timing=off`면 avg는 `n/a`.
 
+PG 17에는 `read_bytes`/`write_bytes` 컬럼이 없으므로 `reads * op_bytes`, `writes * op_bytes`로 계산한다.
+
 ### 6.6 Repl 줄
 
 - primary: `pg_stat_replication` — application_name, state, replay_lag, `pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)`. standby가 여러 대면 한 줄에 들어가는 만큼 표시하고 나머지는 `+N more`
@@ -189,7 +191,7 @@ WHERE datname = current_database()
    - 쿼리 텍스트는 SQL에서 `left(regexp_replace(query, '\s+', ' ', 'g'), 500)`로 한 줄 처리 후 화면 폭에 맞춰 자름
    - 기본 정렬: XACT 내림차순. idle 세션은 기본 숨김 (`i`로 토글)
 2. **Locks**: `pg_blocking_pids` 기반 재귀 블로킹 트리. 최상위 블로커부터 들여쓰기로 표시 (PID, STATE, XACT, 대기 락 종류, 대상 relation, QUERY)
-3. **Tables**: `pg_stat_user_tables` — n_live_tup, n_dead_tup, dead 비율, last_(auto)vacuum, last_(auto)analyze, `total_vacuum_time + total_autovacuum_time` (PG 18). 진행 중인 vacuum은 `pg_stat_progress_vacuum` 진행률을 맨 위에 표시. 기본 정렬: n_dead_tup 내림차순
+3. **Tables**: `pg_stat_user_tables` — n_live_tup, n_dead_tup, dead 비율, last_(auto)vacuum, last_(auto)analyze, `total_vacuum_time + total_autovacuum_time` (PG 18 이상. PG 17에는 컬럼이 없어 `-`로 표시하고 정렬 항목에서도 제외). 진행 중인 vacuum은 `pg_stat_progress_vacuum` 진행률을 맨 위에 표시. 기본 정렬: n_dead_tup 내림차순
 4. **Repl/WAL**: standby별 sent/write/flush/replay LSN, 각 lag, `pg_replication_slots` (active, wal_status, `pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)` 보존량), `pg_stat_wal`, `pg_stat_archiver` 상세
 5. **TopSQL**: `pg_stat_statements` (현재 DB의 dbid만). (userid, queryid)를 키로 calls, total_exec_time, rows, shared_blks_read의 **구간 delta** 상위 N. 정렬: Δtotal_exec_time / Δcalls / 평균 시간
 6. **Size/Disk**: 현재 DB 크기, 테이블·인덱스 크기 상위 N (`pg_total_relation_size`), tablespace별 위치(`pg_tablespace_location`)와 해당 마운트 df 사용률. 30초에 한 번만 조회

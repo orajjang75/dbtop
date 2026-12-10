@@ -2,7 +2,7 @@
 # =============================================================================
 # pgtop.sh - top-style PostgreSQL monitoring tool for the shell
 #
-# Requires: bash 4.3+, psql, df, tput, less / PostgreSQL 18+ / runs locally on the DB server
+# Requires: bash 4.3+, psql, df, tput, less / PostgreSQL 17+ / runs locally on the DB server
 # Privileges: read-only (member of pg_monitor, or superuser). Nothing here modifies the database.
 #
 # Usage:
@@ -44,7 +44,7 @@ FS_WARN=70;        FS_CRIT=85
 FS_ETA_WARN=24;    FS_ETA_CRIT=3
 CPU_WARN=80;       CPU_CRIT=95
 IOWAIT_WARN=20;    IOWAIT_CRIT=40
-MEM_WARN=90;       MEM_CRIT=95
+MEM_WARN=85;       MEM_CRIT=90
 CONN_WARN=80;      CONN_CRIT=90
 IDLETX_WARN=5
 XACT_AGE_WARN=300; XACT_AGE_CRIT=1800
@@ -87,6 +87,7 @@ REPL_TXT=""; XID_TXT=""
 H_CPU=""; H_USR=""; H_SYS=""; H_IOW=""; H_LOAD=""; H_MEM=""; H_MAV=""; H_MTOT=""; H_SWAP=""
 CPU_PREV=()
 VIEW_SQL=""
+PG_VER=0; SQL_IO=""; VAC_TIME_SQL=""     # version dependent, set by set_version_sql
 FILTER=""; GOT_SLOW=0; SNAMES=(); REPLY_LINE=""; LEFT=0; LINE=""; LINE_ITEM=""
 CW=(); CA=(); CV=()
 declare -A SORT_IDX=([1]=0 [3]=0 [5]=0)
@@ -130,7 +131,7 @@ now_ms() {
 
 usage() {
   cat <<EOF
-pgtop ${PGTOP_VERSION} - top-style PostgreSQL monitor (PostgreSQL 18+, local only, read-only)
+pgtop ${PGTOP_VERSION} - top-style PostgreSQL monitor (PostgreSQL 17+, local only, read-only)
 
 Usage: pgtop.sh [-d db] [-U user] [-p port] [-h socket_dir]
                 [-i interval] [-a archive_dir] [-w wal_dir]
@@ -413,7 +414,9 @@ startup_checks() {
   out=$(psql_once "SHOW server_version_num") || die "cannot connect to the database: ${out//$'\n'/ }"
   ver=${out//[[:space:]]/}
   is_uint "$ver" || die "cannot read server_version_num: $out"
-  (( ver >= 180000 )) || die "only PostgreSQL 18 or newer is supported (server_version_num=$ver)"
+  (( ver >= 170000 )) || die "only PostgreSQL 17 or newer is supported (server_version_num=$ver)"
+  PG_VER=$ver
+  set_version_sql
 
   out=$(psql_once "SELECT current_setting('data_directory'), current_setting('port'),
       current_setting('track_io_timing'), pg_has_role(current_user, 'pg_monitor', 'member'),
@@ -561,10 +564,6 @@ WHERE d.datname = current_database();
 EOF
 
 IFS= read -r -d '' SQL_INST <<'EOF' || true
-\echo __PGTOP_S_io
-SELECT coalesce(sum(read_bytes), 0), coalesce(sum(read_time), 0),
-       coalesce(sum(reads), 0), coalesce(sum(write_bytes), 0)
-FROM pg_stat_io WHERE object = 'relation';
 \echo __PGTOP_S_wal
 SELECT wal_bytes FROM pg_stat_wal;
 \echo __PGTOP_S_ckpt
@@ -619,11 +618,31 @@ EOF
 SQL_QTXT="regexp_replace(left(regexp_replace(coalesce(a.query, ''), '[[:space:][:cntrl:]]+', ' ', 'g'), 500), '[^ -~]', '?', 'g')"
 SQL_CUR_LSN="CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END"
 
+# Everything that differs between PostgreSQL 17 and 18+ is decided here.
+#  - pg_stat_io: 18 has read_bytes / write_bytes; 17 has the block size in op_bytes
+#  - pg_stat_user_tables: total_(auto)vacuum_time exists only in 18+ (17 shows "-")
+set_version_sql() {
+  local read_bytes write_bytes
+  if (( PG_VER >= 180000 )); then
+    read_bytes="sum(read_bytes)"; write_bytes="sum(write_bytes)"
+    VAC_TIME_SQL="total_vacuum_time + total_autovacuum_time"
+  else
+    read_bytes="sum(reads * op_bytes)"; write_bytes="sum(writes * op_bytes)"
+    VAC_TIME_SQL=""
+  fi
+  SQL_IO="\\echo __PGTOP_S_io
+SELECT coalesce($read_bytes, 0), coalesce(sum(read_time), 0),
+       coalesce(sum(reads), 0), coalesce($write_bytes, 0)
+FROM pg_stat_io WHERE object = 'relation';
+"
+}
+
 # Sort column names per view -> SNAMES
 sort_names() {
   case $1 in
     1) SNAMES=(xact_age qry_age pid state user app) ;;
-    3) SNAMES=(n_dead_tup dead_pct n_live_tup last_vac vac_time name) ;;
+    3) if [[ -n $VAC_TIME_SQL ]]; then SNAMES=(n_dead_tup dead_pct n_live_tup last_vac vac_time name)
+       else SNAMES=(n_dead_tup dead_pct n_live_tup last_vac name); fi ;;
     5) SNAMES=(total_time calls avg_time) ;;
     *) SNAMES=() ;;
   esac
@@ -726,7 +745,8 @@ LIMIT $(( ROWS + 5 ));
 }
 
 sql_tables() {
-  local flt="" f col flip=0 name
+  local flt="" f col flip=0 name vac_time_col="''"
+  [[ -n $VAC_TIME_SQL ]] && vac_time_col="(($VAC_TIME_SQL) / 1000)::bigint"
   sort_names 3; name=${SNAMES[${SORT_IDX[3]:-0}]}
   if [[ -n $FILTER ]]; then
     f=${FILTER//\'/\'\'}
@@ -737,7 +757,7 @@ sql_tables() {
     dead_pct) col="n_dead_tup::float8 / nullif(n_live_tup + n_dead_tup, 0)" ;;
     n_live_tup) col="n_live_tup" ;;
     last_vac) col="greatest(last_vacuum, last_autovacuum)"; flip=1 ;;
-    vac_time) col="total_vacuum_time + total_autovacuum_time" ;;
+    vac_time) col="$VAC_TIME_SQL" ;;
     *) col="schemaname || '.' || relname" ;;
   esac
   sort_dir "${SORT_DESC[3]:-1}" "$flip"
@@ -754,7 +774,7 @@ SELECT CASE WHEN schemaname = 'public' THEN relname ELSE schemaname || '.' || re
        coalesce(round(100.0 * n_dead_tup / nullif(n_live_tup + n_dead_tup, 0), 1)::text, '0'),
        coalesce(extract(epoch FROM now() - greatest(last_vacuum, last_autovacuum))::bigint::text, ''),
        coalesce(extract(epoch FROM now() - greatest(last_analyze, last_autoanalyze))::bigint::text, ''),
-       ((total_vacuum_time + total_autovacuum_time) / 1000)::bigint
+       $vac_time_col
 FROM pg_stat_user_tables
 $flt
 ORDER BY $col $SDIR $SNULLS, relname
@@ -888,7 +908,7 @@ collect_disk_fs() {
 
 collect_pg() {
   local sql
-  sql=$SQL_HDR$SQL_SESS$SQL_DB$SQL_INST$SQL_REPL
+  sql=$SQL_HDR$SQL_SESS$SQL_DB$SQL_IO$SQL_INST$SQL_REPL
   now_ms
   GOT_SLOW=0
   if (( NOW_S - LAST_SLOW >= SLOW_PERIOD )); then

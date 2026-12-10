@@ -1,6 +1,6 @@
 # pgtop
 
-**PostgreSQL 18 이상**을 위한 `top` 스타일 모니터링 도구입니다. 한 화면에서 제자리 갱신되며, bash 스크립트 하나로 되어 있습니다.
+**PostgreSQL 17 이상**을 위한 `top` 스타일 모니터링 도구입니다. 한 화면에서 제자리 갱신되며, bash 스크립트 하나로 되어 있습니다.
 위쪽 요약으로 "지금 이상이 있는지"를, 아래쪽 목록으로 "누가 원인인지"를 바로 판단할 수 있습니다.
 
 - 파일 하나: [`pgtop.sh`](pgtop.sh). bash와 `psql`만 있으면 되고 따로 설치할 것이 없습니다.
@@ -30,11 +30,11 @@ q:quit 1-6:view s/S:sort f:filter v:query i:idle(off) +/-:intv p:pause t:compact
 
 | | |
 |---|---|
-| 서버 | PostgreSQL **18 이상**만 지원 (시작 시 점검하며, 버전 분기 코드는 없습니다) |
+| 서버 | PostgreSQL **17 이상** (시작 시 점검). PG 17에서는 Tables 뷰의 `VAC TIME`만 `-`로 표시됩니다 |
 | 실행 위치 | DB 서버에서 **postgres OS 계정**으로 실행하는 것을 권장합니다. data 디렉터리가 0700이라 다른 계정은 `pg_wal` 심볼릭 링크를 따라갈 수 없으므로, 그 경우 `-w`로 직접 지정합니다 |
 | OS | Linux (`/proc/stat`, `/proc/meminfo`, `/proc/loadavg` 사용) |
 | 쉘 | bash **4.3 이상** (RHEL/Rocky/Alma 8은 4.4). bash 5 미만에는 `EPOCHREALTIME`이 없어 시간 정밀도가 1초 단위로 떨어집니다 |
-| 도구 | `psql`(18 클라이언트 권장), `df`, `awk`, `sort`, `tput`, `less`, `nproc`, `readlink` |
+| 도구 | `psql`(서버와 같은 버전의 클라이언트 권장), `df`, `awk`, `sort`, `tput`, `less`, `nproc`, `readlink` |
 | DB 권한 | `pg_monitor` role 멤버 또는 superuser |
 | `pg_stat_statements` | 선택 사항. 없으면 TopSQL 뷰에 안내 문구만 표시합니다 |
 
@@ -113,7 +113,7 @@ pgtop.sh [-d db] [-U user] [-p port] [-h socket_dir]
 
 1. **Sessions** (기본): PID, user, DB, app, client, state, wait event, XACT 경과, QRY 경과, `BLKBY`(첫 블로커, 여러 개면 `3988+2`), 쿼리. idle 세션은 기본 숨김입니다.
 2. **Locks**: `pg_blocking_pids` 기반 재귀 블로킹 트리. 최상위 블로커부터 대기자를 들여써서 표시합니다 (state, 트랜잭션 경과, 대기 중인 락, relation, 쿼리).
-3. **Tables**: `pg_stat_user_tables`의 dead 비율, 마지막 vacuum/analyze, 누적 vacuum 시간. 진행 중인 vacuum은 진행률과 함께 맨 위에 표시합니다.
+3. **Tables**: `pg_stat_user_tables`의 dead 비율, 마지막 vacuum/analyze, 누적 vacuum 시간(PG 18 이상. PG 17에는 해당 통계가 없어 `-`). 진행 중인 vacuum은 진행률과 함께 맨 위에 표시합니다.
 4. **Repl/WAL**: standby별 sent/write/flush/replay LSN과 lag, replication slot(active, `wal_status`, 보존 WAL), `pg_stat_wal`, `pg_stat_archiver`.
 5. **TopSQL**: 현재 DB의 `pg_stat_statements`를 `(userid, queryid)`별 **직전 구간 delta**로 보여줍니다 (calls, 시간, 평균, rows, `shared_blks_read`). 뷰에 들어온 뒤 첫 샘플은 기준값입니다. pgtop 자신의 쿼리는 `/* pgtop */` 표식으로 구분해 제외합니다.
 6. **Size/Disk**: DB 크기, 테이블스페이스(위치와 파일시스템 사용률), 큰 테이블·인덱스 상위. 30초에 한 번만 조회합니다.
@@ -177,6 +177,45 @@ standby에서는 수신을 모두 따라잡은 상태면 replay lag를 0으로 �
 `-b`는 헤더, 요약, 경고 줄, Sessions 뷰 상위 20행을 색상·커서 제어 없이 출력합니다. 첫 주기는 기준값 수집만 하고 출력하지
 않으므로, `-b -n 1`도 한 주기를 기다린 뒤 1회 출력하고 `-b -n 3`은 3회 출력합니다.
 
+## 파라미터 점검 (pgparam.sh)
+
+[`pgparam.sh`](pgparam.sh)는 실행 중인 서버의 파라미터를 조회해서 권장값과 나란히 비교한 표를 만듭니다. `pg_settings`만
+읽으며 아무것도 변경하지 않습니다.
+
+```bash
+./pgparam.sh                      # 터미널 표
+./pgparam.sh -x -v                # 확인이 필요한 항목만, 설명 포함
+./pgparam.sh -f md  > report.md   # Markdown 보고서
+./pgparam.sh -f csv > report.csv  # CSV (Excel에서 열기)
+./pgparam.sh -m 128 -c 96         # RAM 128GB, CPU 96코어 기준으로 계산
+```
+
+권장값은 [`postgres/postgresql_parameter_detail.csv`](postgres/postgresql_parameter_detail.csv)에서 읽습니다
+(분류, 파라미터, 권장값, 비고). 값을 바꾸려면 CSV만 고치면 됩니다. 단, 서버 사양에 따라 달라지는 아래 항목은 CSV 값 대신
+이 서버의 RAM과 CPU 코어 수로 계산합니다.
+
+| 파라미터 | 계산식 |
+|---|---|
+| `shared_buffers` | RAM / 4 |
+| `effective_cache_size` | RAM × 0.75 |
+| `work_mem` | (RAM − RAM/4) / (16 × CPU 코어 수) |
+| `max_parallel_workers` | CPU 코어 수 |
+
+계산한 메모리 값은 ±10% 이내면 `OK`로 봅니다(OS가 보고하는 RAM은 장착 용량보다 조금 작습니다).
+
+| STATUS | 의미 |
+|---|---|
+| `OK` | 권장값과 일치 |
+| `LOW` / `HIGH` | 숫자 값이 권장값보다 작음 / 큼 |
+| `DIFF` | 설정이 다름 |
+| `CHECK` | 환경마다 달라 직접 확인이 필요 (노드 이름, 아카이브 명령 등) |
+| `N/A` | 이 서버에 없는 파라미터 (일반 PostgreSQL에서의 EPAS 전용 항목 등) |
+
+`APPLY` 열은 변경을 반영하려면 무엇이 필요한지 보여줍니다: `restart`, `reload`, `PENDING`(이미 바꿨고 재시작 대기 중).
+
+옵션 `-d -U -p -h`는 pgtop과 같습니다. EPAS처럼 `psql` 경로가 다르면 `PSQL=/usr/edb/as17/bin/psql ./pgparam.sh -p 5444`처럼
+지정합니다.
+
 ## 안전장치
 
 - 모든 세션은 `default_transaction_read_only=on`, `statement_timeout=5000`, `lock_timeout=1000`, `application_name=pgtop`으로 실행됩니다.
@@ -208,6 +247,6 @@ shellcheck -x pgtop.sh tests/*.sh
 
 ## 한계
 
-- PostgreSQL 18 이상, 로컬 전용, 한 번에 DB 하나, Linux 전용입니다.
+- PostgreSQL 17 이상, 로컬 전용, 한 번에 DB 하나, Linux 전용입니다.
 - `pg_stat_statements`는 세션을 구분할 수 없어서, pgtop 자신의 쿼리는 `/* pgtop */` 표식 주석으로 알아봅니다. pgtop이 처음 실행되기 전에 이미 쌓인 통계(정규화된 텍스트가 같은 것)는 원래 텍스트를 유지하므로 제외되지 않습니다.
 - Sessions 뷰는 현재 DB의 `client backend` 세션만 보여줍니다.
