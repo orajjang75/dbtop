@@ -42,8 +42,40 @@ q:quit 1-6:view s/S:sort f:filter v:query i:idle(off) +/-:intv p:pause t:compact
 
 ## 빠른 시작
 
+### 1. 실행 전: PGPASSWORD 설정
+
+pgtop은 비밀번호를 묻지 않습니다(`psql -w`). DB가 비밀번호 인증(`scram-sha-256`, `md5`)을 쓰면 **`pgtop.sh`를 실행하기 전에
+환경 변수 `PGPASSWORD`를 설정**해야 합니다. 설정하지 않으면 `cannot connect to the database: ... no password supplied`
+오류로 종료합니다. peer/trust 인증이면 이 단계는 필요 없습니다.
+
 ```bash
-sudo -iu postgres
+sudo -iu postgres                               # 계정을 먼저 바꾼 뒤 설정 (sudo 는 환경 변수를 넘기지 않습니다)
+read -rsp 'DB password: ' PGPASSWORD; echo      # 입력한 비밀번호가 화면과 history 에 남지 않습니다
+export PGPASSWORD
+
+./pgtop.sh -d mydb -U postgres -a /pgarch
+
+unset PGPASSWORD                                # 사용이 끝나면 제거
+```
+
+`export PGPASSWORD='비밀번호'`처럼 바로 적어도 되지만, 비밀번호가 쉘 history에 남습니다.
+
+매번 입력하기 번거로우면 대신 `~/.pgpass` 파일을 쓸 수 있습니다. `호스트:포트:DB:사용자:비밀번호` 형식으로 한 줄을 적고
+권한을 `600`으로 설정합니다(unix socket 접속은 호스트를 `localhost`로 적습니다).
+
+```
+localhost:5432:mydb:postgres:비밀번호
+```
+
+```bash
+chmod 600 ~/.pgpass
+```
+
+[`pgparam.sh`](pgparam.sh)도 같은 방법으로 접속합니다.
+
+### 2. 실행
+
+```bash
 ./pgtop.sh -d mydb -a /pgarch          # 대화형
 ./pgtop.sh -b -n 3 -i 5 > out.txt      # batch: 3회 출력, 일반 텍스트
 ./pgtop.sh --help
@@ -73,7 +105,7 @@ pgtop.sh [-d db] [-U user] [-p port] [-h socket_dir]
 | `-b` | off | batch 모드 (색상·커서 제어 없음) |
 | `-n` | `1` | batch 모드에서 출력할 횟수 |
 
-비밀번호는 묻지 않습니다(`psql -w`). `~/.pgpass`나 peer/trust 인증을 사용하세요.
+비밀번호는 묻지 않습니다(`psql -w`). 실행 전에 [`PGPASSWORD`를 설정](#1-실행-전-pgpassword-설정)하거나 `~/.pgpass`, peer/trust 인증을 사용하세요.
 
 ## 단축키
 
