@@ -209,12 +209,40 @@ standby에서는 수신을 모두 따라잡은 상태면 replay lag를 0으로 �
 | `LOW` / `HIGH` | 숫자 값이 권장값보다 작음 / 큼 |
 | `DIFF` | 설정이 다름 |
 | `CHECK` | 환경마다 달라 직접 확인이 필요 (노드 이름, 아카이브 명령 등) |
-| `N/A` | 이 서버에 없는 파라미터 (일반 PostgreSQL에서의 EPAS 전용 항목 등) |
+| `N/A` | 이 서버에 없는 파라미터 (일반 PostgreSQL에서의 EPAS 전용 항목 등), 또는 이 서버에서 확인할 수 없는 OS 항목 |
 
-`APPLY` 열은 변경을 반영하려면 무엇이 필요한지 보여줍니다: `restart`, `reload`, `PENDING`(이미 바꿨고 재시작 대기 중).
+`APPLY` 열은 변경을 반영하려면 무엇이 필요한지 보여줍니다: `restart`, `reload`, `PENDING`(이미 바꿨고 재시작 대기 중),
+`sysctl`, `root`(OS 관리 작업), `reboot`.
 
 옵션 `-d -U -p -h`는 pgtop과 같습니다. EPAS처럼 `psql` 경로가 다르면 `PSQL=/usr/edb/as17/bin/psql ./pgparam.sh -p 5444`처럼
 지정합니다.
+
+### OS 권고사항 점검
+
+기본 실행은 DB 파라미터에 이어 **OS 설정**도 점검합니다. `-s`로 범위를 고를 수 있습니다.
+
+```bash
+./pgparam.sh                 # DB 파라미터 + OS
+./pgparam.sh -s os -x -v     # OS 항목 중 확인이 필요한 것만, 설명 포함
+./pgparam.sh -s db           # DB 파라미터만
+```
+
+| 구분 | 점검 항목 |
+|---|---|
+| 메모리·swap | `work_mem × max_connections`가 남는 메모리 이내인지, swap 8~16GB, `vm.swappiness=1` |
+| 커널 파라미터 | `vm.overcommit_*`, `vm.dirty_*_bytes`, `vm.zone_reclaim_mode`, `kernel.numa_balancing`, `fs.file-max`, `net.*` |
+| HugePages | `vm.nr_hugepages`(서버의 `shared_memory_size_in_huge_pages` 기준), `huge_pages=on`, THP `never` |
+| 계정·디스크 | PGDATA 소유자·권한, XFS + `noatime`, pg_wal·로그·아카이브의 디스크 분리, pg_wal 크기(`max_wal_size`×2 이상), I/O scheduler, read-ahead |
+| 리소스 리미트 | 실행 중인 postmaster의 nofile, nproc, core, `oom_score_adj`, `PG_OOM_ADJUST_*` |
+| 서비스·보안 | PAM `pam_limits`, `RemoveIPC=no`, SELinux, firewalld, avahi-daemon, 기본 target, `NOZEROCONF`, bonding 모드 |
+| hostname·시각·로케일 | hostname 규칙과 `/etc/hosts` 등록, 시간대, chronyd와 `leapsecmode slew`, `glibc-langpack-ko`, glibc 버전 |
+| CPU·패키지 | tuned 프로파일, CPU governor, 필수 라이브러리, pgbackrest·pgbouncer |
+
+postgres OS 계정으로 실행해야 데이터 디렉터리와 서버 프로세스를 확인할 수 있습니다. DB가 내려가 있어도 `-s os`는
+동작하며, DB 정보가 필요한 항목만 `N/A`가 됩니다.
+
+자동으로 확인하지 않는 것: 노드 간 일치 여부(UID/GID, glibc, `/etc/hosts`), 복제망 MTU ping 테스트, BIOS 전원 정책,
+백업·아카이브 볼륨의 용량 산정.
 
 ## 안전장치
 
