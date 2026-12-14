@@ -550,7 +550,8 @@ SELECT count(*) FILTER (WHERE datname = current_database()),
          - current_setting('superuser_reserved_connections')::int
          - current_setting('reserved_connections')::int
 FROM pg_stat_activity
-WHERE backend_type = 'client backend' AND pid <> pg_backend_pid();
+WHERE backend_type = 'client backend' 
+  AND pid <> pg_backend_pid();
 EOF
 
 IFS= read -r -d '' SQL_DB <<'EOF' || true
@@ -604,7 +605,7 @@ SELECT CASE WHEN schemaname = 'public' THEN relname ELSE schemaname || '.' || re
        n_live_tup, n_dead_tup,
        round(100.0 * n_dead_tup / (n_live_tup + n_dead_tup), 1)
 FROM pg_stat_user_tables
-WHERE n_live_tup + n_dead_tup > 1000
+WHERE n_live_tup + n_dead_tup > 1000000
 ORDER BY n_dead_tup::float8 / (n_live_tup + n_dead_tup) DESC LIMIT 1;
 EOF
 
