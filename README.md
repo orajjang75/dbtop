@@ -84,6 +84,23 @@ chmod 600 ~/.pgpass
 기본 접속은 unix socket입니다. 원격은 지원하지 않습니다. `-h`에는 socket 디렉터리 또는 `localhost`만 쓸 수 있고,
 data 디렉터리가 이 서버에 없으면 시작 시 "not a local database" 오류로 종료합니다.
 
+### socket 디렉터리 지정 (`-h`)
+
+`-h`를 생략하면 psql이 컴파일 시 정해진 기본 위치의 socket을 씁니다. 배포판 패키지(RHEL 계열 rpm 등)는 보통
+`/var/run/postgresql`, 소스로 빌드한 설치는 `/tmp`가 많습니다. 서버의 socket이 기본 위치가 아니면 직접 지정하세요.
+`/`로 시작하는 절대 경로면 어떤 디렉터리든 쓸 수 있습니다.
+
+```bash
+psql -Atc "SHOW unix_socket_directories"   # 서버가 socket을 만드는 위치 (여러 개면 아무 곳이나 사용 가능)
+ls /tmp/.s.PGSQL.*                         # socket 파일(.s.PGSQL.<포트>)이 실제로 있는지 확인
+
+./pgtop.sh -h /tmp -d mydb                 # 옵션으로 지정
+export PGHOST=/tmp                         # 또는 환경 변수 (PGHOST)
+```
+
+`~/.pgtoprc`에서는 `DB_HOST=/tmp`로 지정합니다. 디렉터리를 잘못 지정하면 `cannot connect to the database`로 종료합니다.
+[`pgparam.sh`](pgparam.sh)의 `-h`도 같은 조건입니다.
+
 ## 옵션
 
 ```
