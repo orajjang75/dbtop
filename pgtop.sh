@@ -31,13 +31,17 @@ fi
 DB_NAME=postgres
 DB_USER=postgres
 DB_PORT=5432
-DB_HOST=""
+DB_HOST=/tmp
 INTERVAL=5
 ARCHIVE_DIR=""
 WAL_DIR=""
 LOG_FILE="${HOME:-.}/.pgtop/pgtop.log"
 BATCH=0
 BATCH_COUNT=1
+
+# Input password
+read -rsp 'DB password: ' PGPASSWORD; echo      
+export PGPASSWORD
 
 # Thresholds (spec 9.1). Units: FS_ETA_* = hours, XACT_AGE_* / REPL_LAG_* = seconds
 FS_WARN=70;        FS_CRIT=85
