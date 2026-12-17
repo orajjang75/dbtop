@@ -83,6 +83,7 @@ pgtop 자신의 세션(`pg_backend_pid()`)은 모든 목록·집계에서 제외
 ```
 pgtop  db01:5432/mydb  PG 18.1 (primary)  up 23d 04:11   09:50:12   [5s]  READ-ONLY
 Host : cpu 42% (usr 30 sys 8 iow 4%)  load 6.1/5.8/5.2 (16c)  mem 71% (avail 37G/128G)  swap 0%
+Net  : in 1.2M/s  out 340K/s  (eth0)
 Disk : data /pgdata 62% 310/500G   wal /pgwal 74%! 37/50G +1.2G/h   arch /pgarch 81%! ready 12 fail 0
 Sess : db 142 (inst 180/500 36%)  act 12  idle 118  idle-tx 9!  wait 3  oldest xact 00:12:41!
 Xact : commit 1,284/s  rollback 3/s  deadlock 0  temp 12MB/s  conflict 0
@@ -101,7 +102,7 @@ q:quit 1-6:view s:sort f:filter i:idle +/-:interval p:pause v:query t:compact h:
 | 영역 | 줄 수 | 내용 |
 |---|---|---|
 | 헤더 | 1 | host:port/db, 버전, primary/standby, 가동 시간, 현재 시각, 주기, `READ-ONLY` |
-| 요약 | 7 | Host, Disk, Sess, Xact, Tuple, I/O, Repl |
+| 요약 | 8 | Host, Net, Disk, Sess, Xact, Tuple, I/O, Repl |
 | 경고 줄 | 1 | 임계치 넘은 항목만 색상 표시. 없으면 `OK` (초록) |
 | 탭 바 | 1 | 현재 뷰, 정렬 기준 |
 | 상세 목록 | 나머지 | 터미널 높이에 맞춰 행 수 자동 조절 |
@@ -125,6 +126,8 @@ q:quit 1-6:view s:sort f:filter i:idle +/-:interval p:pause v:query t:compact h:
 | swap | `/proc/meminfo` | `(SwapTotal-SwapFree)/SwapTotal`. SwapTotal=0이면 `swap -` |
 
 외부 명령(`top`, `vmstat`, `free`) 사용 금지. `/proc`만 읽는다.
+
+**Net 줄** (Host 줄 바로 아래, 사용자 요청으로 추가): `/proc/net/dev`의 rx/tx bytes를 인터페이스 합산해 직전 주기와의 차이로 초당 in/out을 표시한다. `lo`, `veth*`, `docker*`, `br-*`, `virbr*`, VLAN(이름에 `.`), bond/bridge 구성원(`/sys/class/net/<if>/master`)은 중복 집계를 피하려고 제외. 임계치 없음, compact 모드에서는 숨김.
 
 ### 6.2 Disk 줄
 

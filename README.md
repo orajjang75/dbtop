@@ -10,6 +10,7 @@
 ```
 pgtop  db01:5432/mydb  PG 18.1 (primary)  up 23d 04:11   09:50:12   [5s]  READ-ONLY
 Host : cpu 42% (usr 30 sys 8 iow 4%)  load 6.1/5.8/5.2 (16c)  mem 71% (avail 37G/128G)  swap 0%
+Net  : in 1.2M/s  out 340K/s  (eth0)
 Disk : data /pgdata 62% 310G/500G   wal /pgwal 74%! 37G/50G +1.2G/h   arch /pgarch 81%! ready 12 fail 0
 Sess : db 142 (inst 180/500 36%)  act 12  idle 118  idle-tx 9!  wait 3!  oldest xact 00:12:41!
 Xact : commit 1,284/s  rollback 3/s  deadlock 0  temp 12M/s  conflict 0
@@ -148,6 +149,7 @@ pgtop.sh [-d db] [-U user] [-p port] [-h socket_dir]
 |---|---|
 | 헤더 | host:port/db, 서버 버전, primary/standby, 가동 시간, 현재 시각, 주기, 상태 플래그(`DISCONNECTED`, `PAUSED`, `LOG ERR`, `READ-ONLY`) |
 | Host | CPU(usr/sys/iowait), load와 코어 수, 메모리(`1 - MemAvailable/MemTotal`), swap. `/proc`만 읽습니다 |
+| Net | 네트워크 초당 수신(in)/송신(out) 바이트와 대상 인터페이스. `/proc/net/dev` 합계이며 `lo`, 가상 링크(`veth*`, `docker*`, `br-*`, `virbr*`), VLAN(`eth0.100`), bond/bridge 구성원은 중복 집계를 피하려고 제외합니다. 경고 임계치는 없고 compact 모드에서는 숨깁니다 |
 | Disk | `data`, `wal`, `arch` 사용률(`df -P -B1`), WAL 시간당 증가량, 가득 차기까지 남은 시간, `.ready` 파일 수와 최근 아카이브 실패 수. `data`와 같은 파일시스템이면 `wal (=data)`처럼 한 번만 표시 |
 | Sess | 현재 DB의 세션(active/idle/idle-in-tx/lock 대기), 인스턴스 연결 수 대비 허용치, 가장 오래된 트랜잭션 |
 | Xact / Tuple | `pg_stat_database`(현재 DB)의 초당 delta |

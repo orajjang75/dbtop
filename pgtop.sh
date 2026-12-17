@@ -90,6 +90,8 @@ XID_AGE=""; READY_N=""; WALDIR_B=""
 REPL_TXT=""; XID_TXT=""
 H_CPU=""; H_USR=""; H_SYS=""; H_IOW=""; H_LOAD=""; H_MEM=""; H_MAV=""; H_MTOT=""; H_SWAP=""
 CPU_PREV=()
+NET_RX=""; NET_TX=""; NET_IFS=""; NET_PREV_RX=""; NET_PREV_TX=""; NET_PREV_IFS=""; NET_PREV_MS=0
+H_NET_IN=""; H_NET_OUT=""
 VIEW_SQL=""
 PG_VER=0; SQL_IO=""; VAC_TIME_SQL=""     # version dependent, set by set_version_sql
 FILTER=""; GOT_SLOW=0; SNAMES=(); REPLY_LINE=""; LEFT=0; LINE=""; LINE_ITEM=""
@@ -890,6 +892,29 @@ collect_os() {
       esac
     done < /proc/meminfo
   fi
+  collect_net
+}
+
+# Network: cumulative rx/tx bytes summed over physical-like interfaces (/proc/net/dev).
+# Skipped to avoid double counting: lo, container/VM virtual links, VLAN sub-interfaces (name has a dot),
+# and bond/bridge members (they have a "master"; the bond/bridge itself is counted).
+collect_net() {
+  local line ifn rxb txb rx=0 tx=0 names=""
+  NET_RX=""; NET_TX=""; NET_IFS=""
+  [[ -r /proc/net/dev ]] || return 0
+  while read -r line; do
+    line=${line/:/ }
+    read -r ifn rxb _ _ _ _ _ _ _ txb _ <<< "$line"
+    is_uint "$rxb" || continue
+    is_uint "$txb" || continue
+    case $ifn in
+      lo|veth*|docker*|br-*|virbr*|*.*) continue ;;
+    esac
+    [[ -e /sys/class/net/$ifn/master ]] && continue
+    rx=$(( rx + rxb )); tx=$(( tx + txb )); names+="${names:+,}$ifn"
+  done < /proc/net/dev
+  [[ -n $names ]] || return 0
+  NET_RX=$rx; NET_TX=$tx; NET_IFS=$names
 }
 
 # Collect usage of data / wal / arch with df -P -B1 (called per path so the output order cannot get mixed up)
@@ -998,6 +1023,17 @@ calc_os() {
     H_MEM=$(( 100 - 100 * MEM_AVAIL / MEM_TOTAL ))
     H_MAV=$(( MEM_AVAIL * 1024 )); H_MTOT=$(( MEM_TOTAL * 1024 ))
     level_of "$H_MEM" "$MEM_WARN" "$MEM_CRIT"; set_alert mem "$LV" "mem" "${H_MEM}%"
+  fi
+
+  # network: bytes/s since the previous cycle (no alert threshold). The interface set must be unchanged and counters must not go backwards
+  H_NET_IN=""; H_NET_OUT=""
+  if [[ -n $NET_IFS ]]; then
+    local dt_ms=$(( NOW_MS - NET_PREV_MS ))
+    if [[ $NET_IFS == "$NET_PREV_IFS" ]] && is_uint "$NET_PREV_RX" && (( dt_ms > 0 && NET_RX >= NET_PREV_RX && NET_TX >= NET_PREV_TX )); then
+      H_NET_IN=$(( (NET_RX - NET_PREV_RX) * 1000 / dt_ms ))
+      H_NET_OUT=$(( (NET_TX - NET_PREV_TX) * 1000 / dt_ms ))
+    fi
+    NET_PREV_RX=$NET_RX; NET_PREV_TX=$NET_TX; NET_PREV_IFS=$NET_IFS; NET_PREV_MS=$NOW_MS
   fi
 
   # swap: WARN if usage increased within the last 5 minutes
@@ -1487,6 +1523,18 @@ line_host() {
   LINE=$s
 }
 
+line_net() {
+  local s="Net  : " a
+  if [[ -z $NET_IFS ]]; then LINE="${s}n/a"; return 0; fi
+  if [[ -n $H_NET_IN ]]; then
+    fmt_bytes "$H_NET_IN"; a=$R; s+="in $a/s"
+    fmt_bytes "$H_NET_OUT"; s+="  out $R/s"
+  else
+    s+="in --  out --"
+  fi
+  LINE="$s  ($NET_IFS)"
+}
+
 # One disk item: disk_item <key> <display name>
 disk_item() {
   local k=$1 name=$2 a b s
@@ -1601,6 +1649,7 @@ render_summary() {
     return 0
   fi
   line_host; fl_marks "$LINE"
+  line_net; fl_marks "$LINE"
   line_disk; fl_marks "$LINE"
   line_sess; fl_marks "$LINE"
   line_xact; fl_marks "$LINE"
@@ -1989,7 +2038,7 @@ build_frame() {
     render_list 21
     return 0
   fi
-  fixed=11; (( COMPACT )) && fixed=7
+  fixed=12; (( COMPACT )) && fixed=7
   if (( ROWS < fixed + 2 || COLS < 60 )); then
     fl "pgtop: terminal too small (need >= 60x$(( fixed + 2 )), have ${COLS}x${ROWS})"
     FRAME=${FRAME%$'\n'}
