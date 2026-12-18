@@ -295,6 +295,53 @@ postgres OS 계정으로 실행해야 데이터 디렉터리와 서버 프로세
 자동으로 확인하지 않는 것: 노드 간 일치 여부(UID/GID, glibc, `/etc/hosts`), 복제망 MTU ping 테스트, BIOS 전원 정책,
 백업·아카이브 볼륨의 용량 산정.
 
+## MySQL 모니터링 (mytop.sh)
+
+`pgtop.sh`의 MySQL 8.0 이상 버전입니다. 화면 구성, 갱신, 경고, 로그 방식은 같고 DB 쪽만 다릅니다(`mysql` 클라이언트를
+`coproc`으로 상주시킵니다). DB 서버 로컬에서만, 조회 전용(`transaction_read_only=ON`)으로 동작합니다.
+
+```bash
+export MYSQL_PWD='...'                  # 비밀번호는 묻지 않습니다. ~/.my.cnf 나 login path 도 사용할 수 있습니다
+./mytop.sh -u mon -S /var/run/mysqld/mysqld.sock
+./mytop.sh -b -n 3 -i 5 > out.txt       # batch
+```
+
+| 옵션 | 기본값 | 설명 |
+|---|---|---|
+| `-u` | `root` | 접속 사용자 |
+| `-S` | `$MYSQL_UNIX_PORT` 또는 클라이언트 기본값 | unix socket 파일 (절대 경로) |
+| `-h` | unix socket | `localhost`, `127.0.0.1`, `::1`만 허용 (TCP로 접속) |
+| `-P` | `$MYSQL_TCP_PORT` 또는 `3306` | 포트 |
+| `-d` | 전체 | 이후 뷰에서 볼 스키마 (지금은 헤더에만 표시) |
+| `-i`, `-l`, `-b`, `-n` | pgtop과 동일 | 갱신 주기, 로그 파일(`~/.mytop/mytop.log`), batch 모드 |
+
+설정 파일은 `~/.mytoprc`(`KEY=VALUE`)이고 임계치 키는 pgtop과 같습니다(`HLL_WARN`/`HLL_CRIT`가 추가됨).
+
+**필요한 권한**: `PROCESS`, `REPLICATION CLIENT`, `SELECT ON performance_schema.*`
+
+```sql
+CREATE USER 'mon'@'localhost' IDENTIFIED BY '...';
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'mon'@'localhost';
+GRANT SELECT ON performance_schema.* TO 'mon'@'localhost';
+```
+
+요약 줄은 Host, Net, Disk(data / binlog / tmp), Sess, Xact, Rows, I/O, Repl입니다.
+
+| 줄 | 내용 |
+|---|---|
+| Sess | 연결 수/`max_connections`, 실행 중(`Threads_running`), sleep, **idle-tx**(트랜잭션을 연 채 대기), lock wait, 가장 오래된 트랜잭션 |
+| Xact | `Questions`(qps), slow, commit/rollback(`Com_commit`/`Com_rollback`, autocommit 문장은 세지 않음), deadlock, 디스크 임시 테이블, history list length(`hll`) |
+| Rows | InnoDB 읽기/삽입/수정/삭제 행 수 |
+| I/O | 버퍼 풀 hit %(구간값), 데이터 읽기/쓰기 바이트, redo 쓰기, fsync, dirty 페이지 비율 |
+| Repl | replica면 `SHOW REPLICA STATUS`(IO/SQL 스레드, 지연), source면 연결된 replica 목록. 복제가 멈추면 CRIT |
+
+Sessions 뷰는 `performance_schema.threads`, `INNODB_TRX`, `data_lock_waits`를 조합해 STATE(`active`/`sleep`/`idle-tx`),
+XACT, QRY, BLKBY(행 잠금을 막고 있는 스레드 ID)를 보여 줍니다. 기본 정렬은 오래된 트랜잭션 순이고 트랜잭션이 없는 sleep
+세션은 숨깁니다(`i`로 토글). 현재 구현 범위는 요약 줄, 경고, 로그, Sessions 뷰이고 키는 `q p + - i t h`입니다.
+Locks, Tables, Repl, Statements, Size 뷰는 아직 없습니다. MariaDB는 지원하지 않습니다(시작 시 종료).
+
+테스트: `tests/mytop_test.sh [8.0|8.4]`(Docker 필요)가 idle-in-tx, 행 잠금 대기, 제한 권한 계정, 읽기 전용 세션을 확인합니다.
+
 ## 안전장치
 
 - 모든 세션은 `default_transaction_read_only=on`, `statement_timeout=5000`, `lock_timeout=1000`, `application_name=pgtop`으로 실행됩니다.
