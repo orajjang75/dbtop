@@ -31,24 +31,49 @@ docker cp "$HERE_W/mytop.sh" "$NAME:/tmp/mytop.sh" || exit 1
 sql() { docker exec -e MYSQL_PWD=rootpw "$NAME" mysql -uroot -e "$1" 2>&1 | grep -v Warning; }
 sql "CREATE DATABASE t; CREATE TABLE t.a (id INT PRIMARY KEY, v INT) ENGINE=InnoDB; INSERT INTO t.a VALUES (1, 0);
      CREATE USER mon@localhost IDENTIFIED BY 'monpw';
-     GRANT PROCESS, REPLICATION CLIENT ON *.* TO mon@localhost; GRANT SELECT ON performance_schema.* TO mon@localhost;"
+     GRANT PROCESS, REPLICATION CLIENT ON *.* TO mon@localhost; GRANT SELECT ON performance_schema.* TO mon@localhost;
+     GRANT SELECT ON t.* TO mon@localhost;"
 
-echo "== MySQL $VER: 6 idle-in-transaction sessions + one blocked UPDATE"
-out=$(docker exec -e MYSQL_PWD=monpw "$NAME" bash -c '
-  for i in 1 2 3 4 5 6; do ( (echo "BEGIN; SELECT 1 FROM t.a;"; sleep 12) | mysql -uroot -prootpw >/dev/null 2>&1 & ); done
-  ( (echo "BEGIN; UPDATE t.a SET v = v + 1 WHERE id = 1;"; sleep 12) | mysql -uroot -prootpw >/dev/null 2>&1 & )
+echo "== MySQL $VER: 6 idle-in-transaction sessions + a chain of blocked UPDATEs, then every view"
+all=$(docker exec -e MYSQL_PWD=monpw "$NAME" bash -c '
+  for i in 1 2 3 4 5 6; do ( (echo "BEGIN; SELECT 1 FROM t.a;"; sleep 40) | mysql -uroot -prootpw >/dev/null 2>&1 & ); done
+  ( (echo "BEGIN; UPDATE t.a SET v = v + 1 WHERE id = 1;"; sleep 40) | mysql -uroot -prootpw >/dev/null 2>&1 & )
   sleep 1
   ( mysql -uroot -prootpw -e "UPDATE t.a SET v = v + 10 WHERE id = 1;" >/dev/null 2>&1 & )
+  sleep 1
+  ( mysql -uroot -prootpw -e "UPDATE t.a SET v = v + 100 WHERE id = 1;" >/dev/null 2>&1 & )
+  ( for i in $(seq 1 40); do mysql -uroot -prootpw -e "SELECT COUNT(*) FROM t.a WHERE id > $i" >/dev/null 2>&1; sleep 0.3; done & )
   sleep 2
-  bash /tmp/mytop.sh -u mon -b -n 1 -i 2 -S '"$SOCK"' 2>&1')
+  for v in 1 2 3 4 5 6; do
+    echo "##VIEW $v"
+    bash /tmp/mytop.sh -u mon -V $v -b -n 1 -i 2 -S '"$SOCK"' 2>&1
+  done')
+out=$(sed -n '/^##VIEW 1$/,/^##VIEW 2$/p' <<< "$all")
 check "header names MySQL $VER"          "$out" "MySQL $VER"
 check "idle-tx counted (7: 6 + blocker)"  "$out" "idle-tx 7"
-check "lock wait counted"                 "$out" "wait 1"
+check "lock waits counted (2)"            "$out" "wait 2"
 check "alert line lists idle-in-tx"       "$out" "idle-in-tx 7"
 check "blocked session shows Lock:row"    "$out" "Lock:row"
 check "Net line present"                  "$out" "Net  :"
 check "I/O line present"                  "$out" "I/O  :"
 check "Repl line present"                 "$out" "Repl : none"
+out=$(sed -n '/^##VIEW 2$/,/^##VIEW 3$/p' <<< "$all")
+check "Locks: blocker is the tree root"   "$out" "idle-tx"
+check "Locks: waiter is indented"         "$out" "+- "
+check "Locks: second-level waiter"        "$out" "  +- "
+check "Locks: lock target"                "$out" "t.a"
+out=$(sed -n '/^##VIEW 3$/,/^##VIEW 4$/p' <<< "$all")
+check "Tables: lists t.a"                 "$out" "t.a"
+check "Tables: has FREE% column"          "$out" "FREE%"
+out=$(sed -n '/^##VIEW 4$/,/^##VIEW 5$/p' <<< "$all")
+check "Repl/Binlog: replica section"      "$out" "(not a replica)"
+check "Repl/Binlog: binary log files"     "$out" "files,"
+out=$(sed -n '/^##VIEW 5$/,/^##VIEW 6$/p' <<< "$all")
+check "TopSQL: shows the SELECT load"     "$out" "FROM \`t\` . \`a\`"
+check "TopSQL: own statements hidden"     "$(grep -c 'UNIX_TIMESTAMP' <<< "$out")" "0"
+out=$(sed -n '/^##VIEW 6$/,$p' <<< "$all")
+check "Size/Disk: schema table"           "$out" "SCHEMA"
+check "Size/Disk: data filesystem"        "$out" "data "
 
 echo "== read-only session: mytop must not be able to write"
 ro=$(docker exec -e MYSQL_PWD=rootpw "$NAME" mysql -uroot --init-command="SET SESSION transaction_read_only=ON" -e "INSERT INTO t.a VALUES (99, 0)" 2>&1)

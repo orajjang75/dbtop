@@ -312,7 +312,8 @@ export MYSQL_PWD='...'                  # 비밀번호는 묻지 않습니다. ~
 | `-S` | `$MYSQL_UNIX_PORT` 또는 클라이언트 기본값 | unix socket 파일 (절대 경로) |
 | `-h` | unix socket | `localhost`, `127.0.0.1`, `::1`만 허용 (TCP로 접속) |
 | `-P` | `$MYSQL_TCP_PORT` 또는 `3306` | 포트 |
-| `-d` | 전체 | 이후 뷰에서 볼 스키마 (지금은 헤더에만 표시) |
+| `-d` | 전체 | Tables/Size 뷰에서 볼 스키마 (생략하면 시스템 스키마를 뺀 모든 스키마) |
+| `-V` | `1` | 시작 뷰(1-6). batch 모드는 이 뷰를 출력합니다 |
 | `-i`, `-l`, `-b`, `-n` | pgtop과 동일 | 갱신 주기, 로그 파일(`~/.mytop/mytop.log`), batch 모드 |
 
 설정 파일은 `~/.mytoprc`(`KEY=VALUE`)이고 임계치 키는 pgtop과 같습니다(`HLL_WARN`/`HLL_CRIT`가 추가됨).
@@ -323,6 +324,7 @@ export MYSQL_PWD='...'                  # 비밀번호는 묻지 않습니다. ~
 CREATE USER 'mon'@'localhost' IDENTIFIED BY '...';
 GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'mon'@'localhost';
 GRANT SELECT ON performance_schema.* TO 'mon'@'localhost';
+GRANT SELECT ON sys.* TO 'mon'@'localhost';        -- Locks 뷰의 metadata lock 절(선택)
 ```
 
 요약 줄은 Host, Net, Disk(data / binlog / tmp), Sess, Xact, Rows, I/O, Repl입니다.
@@ -335,12 +337,30 @@ GRANT SELECT ON performance_schema.* TO 'mon'@'localhost';
 | I/O | 버퍼 풀 hit %(구간값), 데이터 읽기/쓰기 바이트, redo 쓰기, fsync, dirty 페이지 비율 |
 | Repl | replica면 `SHOW REPLICA STATUS`(IO/SQL 스레드, 지연), source면 연결된 replica 목록. 복제가 멈추면 CRIT |
 
-Sessions 뷰는 `performance_schema.threads`, `INNODB_TRX`, `data_lock_waits`를 조합해 STATE(`active`/`sleep`/`idle-tx`),
-XACT, QRY, BLKBY(행 잠금을 막고 있는 스레드 ID)를 보여 줍니다. 기본 정렬은 오래된 트랜잭션 순이고 트랜잭션이 없는 sleep
-세션은 숨깁니다(`i`로 토글). 현재 구현 범위는 요약 줄, 경고, 로그, Sessions 뷰이고 키는 `q p + - i t h`입니다.
-Locks, Tables, Repl, Statements, Size 뷰는 아직 없습니다. MariaDB는 지원하지 않습니다(시작 시 종료).
+### 뷰와 키
 
-테스트: `tests/mytop_test.sh [8.0|8.4]`(Docker 필요)가 idle-in-tx, 행 잠금 대기, 제한 권한 계정, 읽기 전용 세션을 확인합니다.
+| 키 | 뷰 | 내용 |
+|---|---|---|
+| `1` | Sessions | `performance_schema.threads` + `INNODB_TRX` + `data_lock_waits`. STATE(`active`/`sleep`/`idle-tx`), WAIT, XACT, QRY, BLKBY(행 잠금을 막고 있는 스레드 ID, 여러 개면 `15+2`). 기본 정렬은 오래된 트랜잭션 순이고 트랜잭션 없는 sleep 세션은 숨깁니다(`i`로 토글) |
+| `2` | Locks | 행 잠금 대기 트리(최상위 blocker부터 들여쓰기, 대기 중인 잠금 종류와 테이블)와 metadata lock 대기(`sys.schema_table_lock_waits`) |
+| `3` | Tables | 테이블 크기(DATA/INDEX), 테이블스페이스 안의 빈 공간(`DATA_FREE`)과 비율, 서버 시작 이후 읽기/쓰기 행 수. 100MB 이상 테이블은 FREE% 30%/60%에서 `!`/`!!` |
+| `4` | Repl/Binlog | 복제 채널(IO/SQL 스레드, 지연, 소스 로그 위치, 마지막 오류), 연결된 replica, 현재 binlog 위치·GTID·주요 설정, binlog 파일 목록 |
+| `5` | TopSQL | `events_statements_summary_by_digest`의 **구간 delta** 상위 N(호출 수, 시간, 평균, 검사/반환 행). 정렬: 총 시간 / 호출 수 / 평균 시간. mytop 자신의 문장은 제외 |
+| `6` | Size/Disk | 스키마·테이블 크기 상위 10, data/binlog/tmp와 데이터 디렉터리 밖 InnoDB 테이블스페이스의 파일시스템 사용률. 30초에 한 번만 조회 |
+
+`s`/`S` 정렬 순환·반전(Sessions, Tables, TopSQL), `f` 필터(Sessions: 사용자/호스트/상태/DB, Tables: 이름), `v` 세션 ID를 입력하면
+그 세션의 문장 전체를 `less`로 표시(P_S가 보관하는 길이는 기본 1024바이트), `i` `+` `-` `p` `t` `h` `q`는 pgtop과 같습니다.
+`-V 3`처럼 시작 뷰를 고를 수 있고 batch 모드는 그 뷰를 출력합니다.
+
+주의할 점:
+- Tables/Size 뷰는 `information_schema`가 계정이 권한을 가진 테이블만 보여 주므로, 대상 스키마에 `SELECT` 권한이 있어야 합니다
+  (`GRANT SELECT ON mydb.* TO 'mon'@'localhost'`). 크기·행 수는 `information_schema_stats_expiry`(기본 86400초) 동안 캐시됩니다.
+- Locks 뷰의 metadata lock 절은 `SELECT ON sys.*`가 필요합니다. 없으면 `n/a`로 표시하고 나머지는 정상 동작합니다.
+- TopSQL에서 mytop 자신의 문장은 "기본 스키마가 없고 `SHOW`/`performance_schema`/`information_schema` 등을 읽는 문장"으로 가려냅니다.
+  같은 모양의 문장을 기본 스키마 없이 실행하는 다른 클라이언트의 문장도 함께 가려질 수 있습니다.
+- MariaDB는 지원하지 않습니다(시작 시 종료). MySQL 8.0 이상에서 확인했고(8.0, 8.4), 8.4의 replica 쪽 화면은 확인하지 못했습니다.
+
+테스트: `tests/mytop_test.sh [8.0|8.4]`(Docker 필요)가 idle-in-tx, 행 잠금 체인, 여섯 개 뷰, 제한 권한 계정, 읽기 전용 세션을 확인합니다.
 
 ## 안전장치
 

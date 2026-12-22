@@ -9,10 +9,12 @@
 #
 # Usage:
 #   mytop.sh [-d schema] [-u user] [-P port] [-h localhost] [-S socket]
-#            [-i interval] [-l log_file] [-b -n count] [--help]
+#            [-i interval] [-l log_file] [-V view] [-b -n count] [--help]
 #
 #   e.g. mytop.sh -u root -S /var/run/mysqld/mysqld.sock -i 5
-# Keys: i toggle idle sessions | +/- refresh interval | p pause | t compact mode | h help | q quit
+# Keys: 1-6 view (Sessions/Locks/Tables/Repl-Binlog/TopSQL/Size-Disk) | s/S cycle/reverse sort | f filter
+#       v full statement of a session (less) | i toggle idle sessions | +/- refresh interval | p pause
+#       t compact mode | h help | q quit
 # =============================================================================
 MYTOP_VERSION="0.1.0"
 
@@ -48,6 +50,7 @@ IDLETX_WARN=5
 XACT_AGE_WARN=300; XACT_AGE_CRIT=1800
 REPL_LAG_WARN=30;  REPL_LAG_CRIT=300
 HLL_WARN=100000;   HLL_CRIT=1000000      # InnoDB history list length
+FRAG_WARN=30;      FRAG_CRIT=60          # Tables view: DATA_FREE share of tables >= 100 MB
 
 # Internal constants
 QUERY_TIMEOUT=20      # max wait for one SQL batch response (s)
@@ -63,6 +66,12 @@ declare -A RING                     # ring buffer: key -> "t:v t:v ..."
 declare -A ALV ALBL ALVAL MK        # alert level / label / value / ! mark for the screen
 declare -A FSF FSM FSU FSA FSP FSPATH FSOK FSSAME   # filesystem info
 declare -A VAR                      # SHOW GLOBAL VARIABLES (startup)
+declare -A SORT_IDX=([1]=0 [3]=0 [5]=0)
+declare -A SORT_DESC=([1]=1 [3]=1 [5]=1)
+declare -A QTEXT=() TBS_LOC=() TBS_PCT=() TBS_USED=() TBS_TOT=() TBS_MARK=()
+TBS_NAMES=(); SNAMES=(); FILTER=""; SIZE_LAST=-1000000
+TS_PREV=""; TS_PREV_T=""; TS_DELTA=""; TS_TOP=""; TS_READY=0; TS_SPAN=0
+MASTER_STMT=""; TCOND=""
 AKEYS=()
 LVN=(OK WARN CRIT)
 FSKEYS=(data binlog tmp)
@@ -137,7 +146,7 @@ usage() {
 mytop ${MYTOP_VERSION} - top-style MySQL monitor (MySQL 8.0+, local only, read-only)
 
 Usage: mytop.sh [-d schema] [-u user] [-P port] [-h localhost] [-S socket]
-                [-i interval] [-l log_file] [-b -n count] [--help]
+                [-i interval] [-l log_file] [-V view] [-b -n count] [--help]
 
   -d schema      schema to focus on in later views (default: all user schemas)
   -u user        connection user (default: root)
@@ -146,6 +155,7 @@ Usage: mytop.sh [-d schema] [-u user] [-P port] [-h localhost] [-S socket]
   -S socket      unix socket file (default: \$MYSQL_UNIX_PORT or the client default)
   -i sec         refresh interval, 1-60 seconds (default: 5)
   -l file        alert log file (default: ~/.mytop/mytop.log)
+  -V view        first view, 1-6 (default 1); batch mode prints this view
   -b             batch mode (plain text, no colors or cursor control)
   -n count       number of batch-mode outputs (default: 1)
   --help         show this help
@@ -310,7 +320,7 @@ ring_span() {
 # -----------------------------------------------------------------------------
 
 # Config file ~/.mytoprc (KEY=VALUE). It is never sourced: it is parsed line by line and only allowed keys are applied.
-RC_NUM_KEYS=" INTERVAL DB_PORT FS_WARN FS_CRIT FS_ETA_WARN FS_ETA_CRIT CPU_WARN CPU_CRIT IOWAIT_WARN IOWAIT_CRIT MEM_WARN MEM_CRIT CONN_WARN CONN_CRIT IDLETX_WARN XACT_AGE_WARN XACT_AGE_CRIT REPL_LAG_WARN REPL_LAG_CRIT HLL_WARN HLL_CRIT "
+RC_NUM_KEYS=" INTERVAL DB_PORT FS_WARN FS_CRIT FS_ETA_WARN FS_ETA_CRIT CPU_WARN CPU_CRIT IOWAIT_WARN IOWAIT_CRIT MEM_WARN MEM_CRIT CONN_WARN CONN_CRIT IDLETX_WARN XACT_AGE_WARN XACT_AGE_CRIT REPL_LAG_WARN REPL_LAG_CRIT HLL_WARN HLL_CRIT FRAG_WARN FRAG_CRIT "
 RC_STR_KEYS=" DB_NAME DB_USER DB_HOST DB_SOCKET LOG_FILE "
 
 load_rc() {
@@ -359,7 +369,7 @@ parse_args() {
   for a in "$@"; do
     case $a in --help) usage; exit 0 ;; esac
   done
-  while getopts ':d:u:P:h:S:i:l:bn:' opt; do
+  while getopts ':d:u:P:h:S:i:l:bn:V:' opt; do
     case $opt in
       d) DB_NAME=$OPTARG ;;
       u) DB_USER=$OPTARG ;;
@@ -370,6 +380,7 @@ parse_args() {
       l) LOG_FILE=$OPTARG ;;
       b) BATCH=1 ;;
       n) BATCH_COUNT=$OPTARG ;;
+      V) VIEW=$OPTARG ;;
       :) die "option -$OPTARG requires a value (see --help)" ;;
       *) die "unknown option: -$OPTARG (see --help)" ;;
     esac
@@ -378,6 +389,7 @@ parse_args() {
   DB_PORT=$(( 10#$DB_PORT ))
   if ! is_uint "$INTERVAL" || (( 10#$INTERVAL < 1 || 10#$INTERVAL > 60 )); then die "-i must be between 1 and 60: $INTERVAL"; fi
   INTERVAL=$(( 10#$INTERVAL ))
+  if [[ ! $VIEW =~ ^[1-6]$ ]]; then die "-V must be 1-6: $VIEW"; fi
   if ! is_uint "$BATCH_COUNT" || (( 10#$BATCH_COUNT < 1 )); then die "-n must be an integer >= 1: $BATCH_COUNT"; fi
   BATCH_COUNT=$(( 10#$BATCH_COUNT ))
   if [[ -n $DB_HOST ]]; then
@@ -391,7 +403,7 @@ parse_args() {
 
 # Session settings: read-only, short timeouts. The init command is re-applied on every (re)connect.
 setup_session() {
-  DB_BASE=(--no-auto-rehash --batch --raw -N --unbuffered --force --connect-timeout=5
+  DB_BASE=(--no-auto-rehash --batch -N --unbuffered --force --connect-timeout=5
     --default-character-set=utf8mb4 -u "$DB_USER"
     "--init-command=SET SESSION transaction_read_only=ON, SESSION max_execution_time=5000, SESSION lock_wait_timeout=1")
   if [[ -n $DB_HOST ]]; then
@@ -415,7 +427,7 @@ startup_checks() {
   command -v mysql >/dev/null 2>&1 || die "mysql client not found"
   command -v df >/dev/null 2>&1 || die "df not found"
 
-  out=$(mysql_once "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('version','version_comment','datadir','port','pid_file','log_bin','log_bin_basename','tmpdir','max_connections','performance_schema','read_only')") \
+  out=$(mysql_once "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('version','version_comment','datadir','port','pid_file','log_bin','log_bin_basename','tmpdir','max_connections','performance_schema','read_only','information_schema_stats_expiry')") \
     || die "cannot connect to the database: ${out//$'\n'/ }"
   while IFS=$'\x1f' read -r k v; do
     [[ -n $k ]] && VAR[$k]=$v
@@ -578,6 +590,17 @@ SELECT IFNULL(PROCESSLIST_HOST, '') FROM performance_schema.threads
 WHERE PROCESSLIST_COMMAND LIKE 'Binlog Dump%' ORDER BY PROCESSLIST_ID;
 EOF
 
+# InnoDB tablespace files outside the data directory (their filesystems are watched too); queried every SLOW_PERIOD
+IFS= read -r -d '' SQL_TBS <<'EOF' || true
+SELECT '__MYTOP_S_tbs';
+SELECT ts.NAME, df.PATH FROM information_schema.INNODB_TABLESPACES ts
+JOIN information_schema.INNODB_DATAFILES df ON df.SPACE = ts.SPACE
+WHERE df.PATH LIKE '/%' ORDER BY ts.NAME;
+EOF
+
+# Digest text flattened to one line
+SQL_DTXT="REGEXP_REPLACE(LEFT(REGEXP_REPLACE(IFNULL(DIGEST_TEXT, ''), '[[:space:][:cntrl:]]+', ' '), 500), '[^ -~]', '?')"
+
 # Query text flattened to one line (whitespace/control chars -> space, non-ASCII -> ?)
 SQL_QTXT="REGEXP_REPLACE(LEFT(REGEXP_REPLACE(IFNULL(COALESCE(t.PROCESSLIST_INFO, e.SQL_TEXT), ''), '[[:space:][:cntrl:]]+', ' '), 500), '[^ -~]', '?')"
 
@@ -587,13 +610,50 @@ SQL_QTXT="REGEXP_REPLACE(LEFT(REGEXP_REPLACE(IFNULL(COALESCE(t.PROCESSLIST_INFO,
 #    2 Source_Host, 11 Replica_IO_Running, 12 Replica_SQL_Running, 33 Seconds_Behind_Source
 set_version_sql() {
   if (( MYSQL_VER >= 80022 )); then REPL_STMT="SHOW REPLICA STATUS"; else REPL_STMT="SHOW SLAVE STATUS"; fi
+  #  - SHOW MASTER STATUS was replaced by SHOW BINARY LOG STATUS in 8.2 (and removed in 8.4)
+  if (( MYSQL_VER >= 80200 )); then MASTER_STMT="SHOW BINARY LOG STATUS"; else MASTER_STMT="SHOW MASTER STATUS"; fi
+}
+
+
+# Sort column names per view -> SNAMES
+sort_names() {
+  case $1 in
+    1) SNAMES=(xact_age qry_age id state user host) ;;
+    3) SNAMES=(data_len free_pct rows reads writes name) ;;
+    5) SNAMES=(total_time calls avg_time) ;;
+    *) SNAMES=() ;;
+  esac
+}
+
+# Quote a value for a SQL string literal (without the surrounding quotes)
+sql_esc() { R=${1//\\/\\\\}; R=${R//\'/\'\'}; }
+
+# Schema condition for information_schema.TABLES: -d schema, otherwise every user schema
+tables_cond() {
+  TCOND="t.TABLE_TYPE = 'BASE TABLE' AND t.TABLE_SCHEMA NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema')"
+  if [[ -n $DB_NAME ]]; then sql_esc "$DB_NAME"; TCOND+=" AND t.TABLE_SCHEMA = '$R'"; fi
 }
 
 # Sessions: foreground threads (performance_schema) + open InnoDB transaction + first blocker (data_lock_waits).
-# Idle sessions without a transaction are hidden unless SHOW_IDLE. Order: transaction age, oldest first.
+# Idle sessions without a transaction are hidden unless SHOW_IDLE.
 sql_sessions() {
-  local idle_cond="AND NOT (t.PROCESSLIST_COMMAND = 'Sleep' AND x.trx_id IS NULL)"
+  local idle_cond="AND NOT (t.PROCESSLIST_COMMAND = 'Sleep' AND x.trx_id IS NULL)" flt="" f col name dir="DESC"
   (( SHOW_IDLE )) && idle_cond=""
+  sort_names 1; name=${SNAMES[${SORT_IDX[1]:-0}]}
+  (( ${SORT_DESC[1]:-1} )) || dir="ASC"
+  case $name in
+    xact_age) col="s.xact" ;;
+    qry_age) col="s.qry" ;;
+    id) col="s.id" ;;
+    state) col="s.lbl" ;;
+    user) col="s.usr" ;;
+    *) col="s.host" ;;
+  esac
+  if [[ -n $FILTER ]]; then
+    sql_esc "$FILTER"; f=$R
+    flt="WHERE LOCATE(LOWER('$f'), LOWER(s.usr)) > 0 OR LOCATE(LOWER('$f'), LOWER(s.host)) > 0
+         OR LOCATE(LOWER('$f'), LOWER(s.lbl)) > 0 OR LOCATE(LOWER('$f'), LOWER(s.db)) > 0"
+  fi
   VIEW_SQL="SELECT '__MYTOP_S_vsess';
 WITH blk AS (
   SELECT CAST(w.REQUESTING_ENGINE_TRANSACTION_ID AS CHAR) AS rtrx,
@@ -603,27 +663,166 @@ WITH blk AS (
   JOIN information_schema.INNODB_TRX b ON b.trx_id = CAST(w.BLOCKING_ENGINE_TRANSACTION_ID AS CHAR)
   GROUP BY 1
 )
-SELECT t.PROCESSLIST_ID,
-       REGEXP_REPLACE(IFNULL(t.PROCESSLIST_USER, ''), '[^ -~]', '?'),
-       IFNULL(t.PROCESSLIST_DB, ''),
-       IFNULL(t.PROCESSLIST_HOST, 'local'),
-       CASE WHEN t.PROCESSLIST_COMMAND = 'Sleep' THEN IF(x.trx_id IS NULL, 'sleep', 'idle-tx')
-            WHEN t.PROCESSLIST_COMMAND LIKE 'Binlog Dump%' THEN 'binlog'
-            ELSE 'active' END,
-       CASE WHEN x.trx_state = 'LOCK WAIT' THEN 'Lock:row' ELSE IFNULL(t.PROCESSLIST_STATE, '') END,
-       IFNULL(TIMESTAMPDIFF(SECOND, x.trx_started, NOW()), ''),
-       IFNULL(t.PROCESSLIST_TIME, ''),
-       IFNULL(CONCAT(blk.first_blocker, IF(blk.n_blockers > 1, CONCAT('+', blk.n_blockers - 1), '')), ''),
-       $SQL_QTXT
-FROM performance_schema.threads t
-LEFT JOIN information_schema.INNODB_TRX x ON x.trx_mysql_thread_id = t.PROCESSLIST_ID
-LEFT JOIN blk ON blk.rtrx = x.trx_id
-LEFT JOIN performance_schema.events_statements_current e ON e.THREAD_ID = t.THREAD_ID
-WHERE t.NAME = 'thread/sql/one_connection'
-  AND t.PROCESSLIST_ID <> CONNECTION_ID()
-  $idle_cond
-ORDER BY (x.trx_started IS NULL), x.trx_started, t.PROCESSLIST_ID
+SELECT s.id, s.usr, s.db, s.host, s.lbl, s.wt, IFNULL(s.xact, ''), IFNULL(s.qry, ''), s.blk, s.qtxt
+FROM (
+  SELECT t.PROCESSLIST_ID AS id,
+         REGEXP_REPLACE(IFNULL(t.PROCESSLIST_USER, ''), '[^ -~]', '?') AS usr,
+         IFNULL(t.PROCESSLIST_DB, '') AS db,
+         IFNULL(t.PROCESSLIST_HOST, 'local') AS host,
+         CASE WHEN t.PROCESSLIST_COMMAND = 'Sleep' THEN IF(x.trx_id IS NULL, 'sleep', 'idle-tx')
+              WHEN t.PROCESSLIST_COMMAND LIKE 'Binlog Dump%' THEN 'binlog'
+              ELSE 'active' END AS lbl,
+         CASE WHEN x.trx_state = 'LOCK WAIT' THEN 'Lock:row' ELSE IFNULL(t.PROCESSLIST_STATE, '') END AS wt,
+         TIMESTAMPDIFF(SECOND, x.trx_started, NOW()) AS xact,
+         t.PROCESSLIST_TIME AS qry,
+         IFNULL(CONCAT(blk.first_blocker, IF(blk.n_blockers > 1, CONCAT('+', blk.n_blockers - 1), '')), '') AS blk,
+         $SQL_QTXT AS qtxt
+  FROM performance_schema.threads t
+  LEFT JOIN information_schema.INNODB_TRX x ON x.trx_mysql_thread_id = t.PROCESSLIST_ID
+  LEFT JOIN blk ON blk.rtrx = x.trx_id
+  LEFT JOIN performance_schema.events_statements_current e ON e.THREAD_ID = t.THREAD_ID
+  WHERE t.NAME = 'thread/sql/one_connection'
+    AND t.PROCESSLIST_ID <> CONNECTION_ID()
+    $idle_cond
+) s
+$flt
+ORDER BY ($col IS NULL), $col $dir, s.id
 LIMIT $(( ROWS + 5 ));
+"
+}
+
+# Blocking tree: starts from the top-level blockers (sessions that block others but are not blocked) and follows the waiters.
+# Second part: metadata lock waits (sys.schema_table_lock_waits; needs SELECT on sys.*).
+sql_locks() {
+  VIEW_SQL="SELECT '__MYTOP_S_vlock';
+WITH RECURSIVE edges AS (
+  SELECT DISTINCT b.trx_mysql_thread_id AS blocker, r.trx_mysql_thread_id AS waiter
+  FROM performance_schema.data_lock_waits w
+  JOIN information_schema.INNODB_TRX r ON r.trx_id = CAST(w.REQUESTING_ENGINE_TRANSACTION_ID AS CHAR)
+  JOIN information_schema.INNODB_TRX b ON b.trx_id = CAST(w.BLOCKING_ENGINE_TRANSACTION_ID AS CHAR)
+), roots AS (
+  SELECT DISTINCT blocker AS id FROM edges WHERE blocker NOT IN (SELECT waiter FROM edges)
+), tree AS (
+  SELECT id, 0 AS depth, CAST(LPAD(id, 12, '0') AS CHAR(1000)) AS path FROM roots
+  UNION ALL
+  SELECT e.waiter, tr.depth + 1, CONCAT(tr.path, '.', LPAD(e.waiter, 12, '0'))
+  FROM tree tr JOIN edges e ON e.blocker = tr.id
+  WHERE LOCATE(LPAD(e.waiter, 12, '0'), tr.path) = 0 AND tr.depth < 20
+)
+SELECT tr.depth, tr.id,
+       CASE WHEN x.trx_state = 'LOCK WAIT' THEN 'lock-wait'
+            WHEN t.PROCESSLIST_COMMAND = 'Sleep' THEN IF(x.trx_id IS NULL, 'sleep', 'idle-tx')
+            ELSE 'active' END,
+       IFNULL(TIMESTAMPDIFF(SECOND, x.trx_started, NOW()), ''),
+       IFNULL((SELECT CONCAT(dl.LOCK_TYPE, ':', dl.LOCK_MODE) FROM performance_schema.data_locks dl
+               WHERE dl.ENGINE_LOCK_ID = x.trx_requested_lock_id LIMIT 1), ''),
+       IFNULL((SELECT CONCAT(dl.OBJECT_SCHEMA, '.', dl.OBJECT_NAME) FROM performance_schema.data_locks dl
+               WHERE dl.ENGINE_LOCK_ID = x.trx_requested_lock_id LIMIT 1), ''),
+       $SQL_QTXT
+FROM tree tr
+LEFT JOIN performance_schema.threads t ON t.PROCESSLIST_ID = tr.id
+LEFT JOIN information_schema.INNODB_TRX x ON x.trx_mysql_thread_id = tr.id
+LEFT JOIN performance_schema.events_statements_current e ON e.THREAD_ID = t.THREAD_ID
+ORDER BY tr.path
+LIMIT $(( ROWS + 5 ));
+SELECT '__MYTOP_S_vmdl';
+SELECT waiting_pid, blocking_pid, CONCAT(object_schema, '.', object_name),
+       CONCAT(waiting_lock_type, ' <- ', blocking_lock_type),
+       REGEXP_REPLACE(LEFT(REGEXP_REPLACE(IFNULL(waiting_query, ''), '[[:space:][:cntrl:]]+', ' '), 500), '[^ -~]', '?')
+FROM sys.schema_table_lock_waits ORDER BY waiting_pid LIMIT 10;
+"
+}
+
+# Tables: size, fragmentation (DATA_FREE) and cumulative row operations of every user table
+sql_tables() {
+  local flt="" f col name dir="DESC"
+  sort_names 3; name=${SNAMES[${SORT_IDX[3]:-0}]}
+  (( ${SORT_DESC[3]:-1} )) || dir="ASC"
+  tables_cond
+  if [[ -n $FILTER ]]; then
+    sql_esc "$FILTER"; f=$R
+    flt="WHERE LOCATE(LOWER('$f'), LOWER(s.nm)) > 0"
+  fi
+  case $name in
+    data_len) col="(s.data_ + s.idx_)" ;;
+    free_pct) col="s.pct_" ;;
+    rows) col="s.rws" ;;
+    reads) col="s.rd" ;;
+    writes) col="s.wr" ;;
+    *) col="s.nm" ;;
+  esac
+  VIEW_SQL="SELECT '__MYTOP_S_vtab';
+SELECT s.nm, s.rws, s.data_, s.idx_, s.free_, IFNULL(s.pct_, 0), s.rd, s.wr
+FROM (
+  SELECT CONCAT(t.TABLE_SCHEMA, '.', t.TABLE_NAME) AS nm,
+         IFNULL(t.TABLE_ROWS, 0) AS rws, IFNULL(t.DATA_LENGTH, 0) AS data_, IFNULL(t.INDEX_LENGTH, 0) AS idx_,
+         IFNULL(t.DATA_FREE, 0) AS free_,
+         ROUND(100 * IFNULL(t.DATA_FREE, 0) / NULLIF(IFNULL(t.DATA_LENGTH, 0) + IFNULL(t.INDEX_LENGTH, 0) + IFNULL(t.DATA_FREE, 0), 0), 1) AS pct_,
+         IFNULL(io.COUNT_READ, 0) AS rd, IFNULL(io.COUNT_WRITE, 0) AS wr
+  FROM information_schema.TABLES t
+  LEFT JOIN performance_schema.table_io_waits_summary_by_table io
+         ON io.OBJECT_SCHEMA = t.TABLE_SCHEMA AND io.OBJECT_NAME = t.TABLE_NAME
+  WHERE $TCOND
+) s
+$flt
+ORDER BY ($col IS NULL), $col $dir, s.nm
+LIMIT $(( ROWS + 5 ));
+"
+}
+
+# Repl/Binlog: the replica channels come from the SHOW REPLICA STATUS of every cycle (SEC[replst])
+sql_repl() {
+  VIEW_SQL=""
+  VIEW_SQL+="SELECT '__MYTOP_S_vdump';
+SELECT PROCESSLIST_ID, IFNULL(PROCESSLIST_USER, ''), IFNULL(PROCESSLIST_HOST, ''), IFNULL(PROCESSLIST_TIME, ''),
+       IFNULL(PROCESSLIST_STATE, '')
+FROM performance_schema.threads WHERE PROCESSLIST_COMMAND LIKE 'Binlog Dump%' ORDER BY PROCESSLIST_ID;
+SELECT '__MYTOP_S_vgtid';
+SELECT @@gtid_mode, @@binlog_format, @@sync_binlog, @@innodb_flush_log_at_trx_commit, @@binlog_expire_logs_seconds;
+"
+  if (( HAS_BINLOG )); then
+    VIEW_SQL+="SELECT '__MYTOP_S_vmst';
+$MASTER_STMT;
+SELECT '__MYTOP_S_vbl';
+SHOW BINARY LOGS;
+"
+  fi
+}
+
+# TopSQL: snapshot of the cumulative statement digests. Query text is fetched separately, only for the top rows.
+# mytop's own statements are left out (no default schema and they read the monitoring tables / SHOW / SELECT ?).
+sql_topsql() {
+  VIEW_SQL="SELECT '__MYTOP_S_vtst';
+SELECT UNIX_TIMESTAMP(NOW(3));
+SELECT '__MYTOP_S_vts';
+SELECT IFNULL(SCHEMA_NAME, '-'), DIGEST, COUNT_STAR, ROUND(SUM_TIMER_WAIT / 1000000000, 3),
+       SUM_ROWS_EXAMINED, SUM_ROWS_SENT
+FROM performance_schema.events_statements_summary_by_digest
+WHERE DIGEST IS NOT NULL
+  AND NOT (SCHEMA_NAME IS NULL AND (DIGEST_TEXT LIKE 'SHOW %' OR DIGEST_TEXT = 'SELECT ?'
+           OR DIGEST_TEXT LIKE '%performance\\\\_schema%' OR DIGEST_TEXT LIKE '%information\\\\_schema%'
+           OR DIGEST_TEXT LIKE '%UNIX\\\\_TIMESTAMP%' OR DIGEST_TEXT LIKE 'SET %'))
+ORDER BY SUM_TIMER_WAIT DESC LIMIT 5000;
+"
+}
+
+# Size/Disk: involves scans of information_schema, so it is queried at most once every 30 seconds
+sql_size() {
+  VIEW_SQL=""
+  if (( NOW_S - SIZE_LAST < SLOW_PERIOD )) && [[ -n ${SEC[vsz1]:-} ]]; then return 0; fi
+  tables_cond
+  VIEW_SQL="SELECT '__MYTOP_S_vsz1';
+SELECT IFNULL(SUM(t.DATA_LENGTH + t.INDEX_LENGTH), 0), IFNULL(SUM(t.DATA_FREE), 0), COUNT(*)
+FROM information_schema.TABLES t WHERE $TCOND;
+SELECT '__MYTOP_S_vsz2';
+SELECT t.TABLE_SCHEMA, COUNT(*), SUM(t.DATA_LENGTH), SUM(t.INDEX_LENGTH), SUM(t.DATA_FREE)
+FROM information_schema.TABLES t WHERE $TCOND
+GROUP BY t.TABLE_SCHEMA ORDER BY SUM(t.DATA_LENGTH + t.INDEX_LENGTH) DESC, 1 LIMIT 10;
+SELECT '__MYTOP_S_vsz3';
+SELECT CONCAT(t.TABLE_SCHEMA, '.', t.TABLE_NAME), IFNULL(t.DATA_LENGTH, 0) + IFNULL(t.INDEX_LENGTH, 0),
+       IFNULL(t.DATA_LENGTH, 0), IFNULL(t.INDEX_LENGTH, 0), IFNULL(t.DATA_FREE, 0)
+FROM information_schema.TABLES t WHERE $TCOND
+ORDER BY 2 DESC, 1 LIMIT 10;
 "
 }
 
@@ -632,6 +831,11 @@ build_view_sql() {
   VIEW_SQL=""
   case $VIEW in
     1) sql_sessions ;;
+    2) sql_locks ;;
+    3) sql_tables ;;
+    4) sql_repl ;;
+    5) sql_topsql ;;
+    6) sql_size ;;
     *) ;;
   esac
 }
@@ -719,6 +923,7 @@ $REPL_STMT;
     if (( HAS_BINLOG )); then sql+="SELECT '__MYTOP_S_binlog';
 SHOW BINARY LOGS;
 "; fi
+    sql+=$SQL_TBS
     LAST_SLOW=$NOW_S
     GOT_SLOW=1
   fi
@@ -912,6 +1117,7 @@ calc_db() {
     fi
   fi
 
+  (( GOT_SLOW )) && calc_tablespaces
   calc_db_alerts
   calc_repl
 }
@@ -1053,7 +1259,111 @@ calc_disk() {
 declare -A FS_RATE_H FS_ETA_H FS_ETA_T
 ETA_TXT=""
 
-post_view() { return 0; }
+
+
+# Processing right after a view query (TopSQL delta, Size query time)
+post_view() {
+  case $VIEW in
+    5) ts_calc; ts_prepare ;;
+    6) [[ -n $VIEW_SQL ]] && SIZE_LAST=$NOW_S ;;
+  esac
+  return 0
+}
+
+# Pick the top N rows for the sort key and fetch only the query texts we do not know yet
+ts_prepare() {
+  local US=$'\x1f' name ord="-gr" n k u q rest list="" sql
+  TS_TOP=""
+  [[ -n $TS_DELTA ]] || return 0
+  sort_names 5; name=${SNAMES[${SORT_IDX[5]:-0}]}
+  (( ${SORT_DESC[5]:-1} )) || ord="-g"
+  n=$(( ROWS > 60 ? 60 : ROWS ))
+  (( ${#QTEXT[@]} > 3000 )) && QTEXT=()
+  TS_TOP=$(LC_ALL=C awk -F"$US" -v mode="$name" -v own="" "$AWK_TSKEY" <<< "$TS_DELTA" \
+    | LC_ALL=C sort -t "$US" "$ord" -k1,1 | head -n "$n" | cut -d "$US" -f2-)
+  while IFS=$US read -r u q rest; do
+    [[ $q =~ ^[0-9a-f]{64}$ ]] || continue
+    [[ -n ${QTEXT["$u:$q"]+x} ]] && continue
+    list+="${list:+,}'$q'"
+  done <<< "$TS_TOP"
+  [[ -n $list ]] || return 0
+  sql="SELECT '__MYTOP_S_vtq';
+SELECT IFNULL(SCHEMA_NAME, '-'), DIGEST, $SQL_DTXT FROM performance_schema.events_statements_summary_by_digest
+WHERE DIGEST IN ($list);
+"
+  if ! db_exec "$sql"; then on_db_failure; return 0; fi
+  while IFS=$US read -r u q rest; do
+    [[ -n $u ]] && QTEXT["$u:$q"]=$rest
+  done <<< "${SEC[vtq]:-}"
+  # mark keys whose text was never found so they are not queried again and again
+  while IFS=$US read -r u q rest; do
+    [[ $q =~ ^[0-9a-f]{64}$ ]] || continue
+    [[ -n ${QTEXT["$u:$q"]+x} ]] || QTEXT["$u:$q"]="(text unavailable)"
+  done <<< "$TS_TOP"
+}
+
+# Filesystem usage of InnoDB tablespace files that live outside the data directory (every 30 s).
+# Alerts only for filesystems not already covered by data / binlog / tmp.
+calc_tablespaces() {
+  local name path loc fs tot used avail pct mnt _h k dup tot2 san
+  local -A seen=()
+  TBS_NAMES=()
+  sec_ok tbs || return 0
+  for k in "${FSKEYS[@]}"; do
+    [[ ${FSOK[$k]:-} == ok ]] && seen["${FSF[$k]}|${FSM[$k]}"]=1
+  done
+  while IFS=$'\x1f' read -r name path; do
+    [[ -n $name ]] || continue
+    loc=${path%/*}
+    TBS_NAMES+=("$name"); TBS_LOC[$name]=$loc; TBS_PCT[$name]=""; TBS_USED[$name]=""; TBS_TOT[$name]=""; TBS_MARK[$name]=""
+    [[ -d $loc ]] || continue
+    fs=""
+    { read -r _h; read -r fs tot used avail pct mnt; } < <(df -P -B1 -- "$loc" 2>/dev/null)
+    if ! is_uint "$tot" || ! is_uint "$used" || ! is_uint "$avail"; then continue; fi
+    tot2=$(( used + avail ))
+    if (( tot2 > 0 )); then pct=$(( (used * 100 + tot2 - 1) / tot2 )); else pct=0; fi
+    TBS_PCT[$name]=$pct; TBS_USED[$name]=$used; TBS_TOT[$name]=$tot2
+    level_of "$pct" "$FS_WARN" "$FS_CRIT"
+    case $LV in 1) TBS_MARK[$name]="!" ;; 2) TBS_MARK[$name]="!!" ;; esac
+    dup=0; [[ -n ${seen["$fs|$mnt"]:-} ]] && dup=1
+    seen["$fs|$mnt"]=1
+    if (( ! dup )); then
+      san=${name//[^A-Za-z0-9_]/_}
+      set_alert "ts_${san}_fs" "$LV" "ts $name fs" "${pct}%"
+    fi
+  done <<< "${SEC[tbs]}"
+}
+
+ts_reset() { TS_PREV=""; TS_PREV_T=""; TS_DELTA=""; TS_TOP=""; TS_READY=0; TS_SPAN=0; }
+
+# awk: previous/current snapshot -> interval delta (only statements whose calls or time changed). Statistics resets (decreases) are skipped.
+# shellcheck disable=SC2016
+AWK_TSDELTA='
+NR == FNR { if ($1 == "#" || $1 == "") next; k = $1 SUBSEP $2; pc[k] = $3; pt[k] = $4; pr[k] = $5; pb[k] = $6; next }
+$1 == "" { next }
+{
+  k = $1 SUBSEP $2
+  if (k in pc) { dc = $3 - pc[k]; dt = $4 - pt[k]; dr = $5 - pr[k]; db = $6 - pb[k] }
+  else { dc = $3; dt = $4; dr = $5; db = $6 }
+  if (dc < 0 || dt < 0) next
+  if (dc == 0 && dt == 0) next
+  printf "%s\037%s\037%.0f\037%.3f\037%.0f\037%.0f\n", $1, $2, dc, dt, dr, db
+}'
+# shellcheck disable=SC2016
+AWK_TSKEY='{ if (index(own, " " $1 ":" $2 " ")) next; if (mode == "calls") v = $3; else if (mode == "avg_time") v = ($3 > 0 ? $4 / $3 : 0); else v = $4; printf "%.6f\037%s\n", v, $0 }'
+
+ts_calc() {
+  local cur=${SEC[vts]:-} t=${SEC[vtst]:-}
+  TS_DELTA=""
+  if [[ -n ${SECERR[vts]:-} || -n ${SECERR[vtst]:-} ]]; then return 0; fi
+  is_num "$t" || return 0
+  if [[ -n $TS_PREV_T ]]; then
+    TS_DELTA=$(LC_ALL=C awk -F'\037' "$AWK_TSDELTA" <(printf '#\n%s\n' "$TS_PREV") <(printf '%s\n' "$cur"))
+    TS_READY=1
+    TS_SPAN=$(( ${t%%.*} - ${TS_PREV_T%%.*} ))
+  fi
+  TS_PREV=$cur; TS_PREV_T=$t
+}
 
 # -----------------------------------------------------------------------------
 # Screen: frame assembly (truncate to width first, then apply colors)
@@ -1275,11 +1585,12 @@ render_summary() {
 }
 
 render_tabbar() {
-  local names=("Sessions") i s="--" tail pad
+  local names=("Sessions" "Locks" "Tables" "Repl/Binlog" "TopSQL" "Size/Disk") i s="--" tail pad
   for i in "${!names[@]}"; do
     if (( i + 1 == VIEW )); then s+="[$(( i + 1 )):${names[i]}] "; else s+="$(( i + 1 )):${names[i]} "; fi
   done
-  tail="---- sort: xact_age desc ----"
+  sort_label
+  tail="---- $R ----"
   pad=$(( RW - ${#s} - ${#tail} ))
   (( pad < 1 )) && pad=1
   printf -v pad '%*s' "$pad" ''
@@ -1316,6 +1627,20 @@ render_alert() {
   fi
 }
 
+# Sort/filter label text
+sort_label() {
+  local name d
+  sort_names "$VIEW"
+  if (( ${#SNAMES[@]} )); then
+    name=${SNAMES[${SORT_IDX[$VIEW]:-0}]}
+    if (( ${SORT_DESC[$VIEW]:-1} )); then d=desc; else d=asc; fi
+    R="sort: $name $d"
+  elif [[ $VIEW == 2 ]]; then R="sort: tree"
+  else R="sort: -"
+  fi
+  if [[ -n $FILTER && ( $VIEW == 1 || $VIEW == 3 ) ]]; then R+=" filter: $FILTER"; fi
+}
+
 # Build one table row: globals CW (widths) CA (l/r) CV (values) -> R (the caller appends the last column)
 fmt_cells() {
   local i cell
@@ -1342,6 +1667,349 @@ view_empty() {   # <section> <empty-result text>
     return 0
   fi
   return 1
+}
+
+# decimal ms -> 12.34 / 1,234 ; centi (integer, x100) -> 12.34
+fmt_centi() {
+  local cv=${1:-0}
+  if (( cv >= 1000000 )); then fmt_cnt "$(( cv / 100 ))"; else printf -v R '%d.%02d' $(( cv / 100 )) $(( cv % 100 )); fi
+}
+fmt_ms() {
+  local s=${1:-} i f
+  if ! is_num "$s"; then R="--"; return 0; fi
+  i=${s%%.*}; f=""; [[ $s == *.* ]] && f=${s#*.}
+  f="${f}00"; f=${f:0:2}
+  fmt_centi $(( 10#${i:-0} * 100 + 10#$f ))
+}
+
+
+# Locks: tree ordered blocker -> waiter, then metadata lock waits
+render_locks() {
+  LEFT=$1
+  local depth pid st xs lock rel qry ind pidtxt xf qw fixed=0 i
+  CW=(16 10 8 22 24); CA=(l l r l l)
+  for i in "${CW[@]}"; do fixed=$(( fixed + i + 1 )); done
+  qw=$(( RW - fixed )); (( qw < 10 )) && qw=10
+  CV=(ID STATE XACT "WAITING FOR" RELATION); fmt_cells; fln "${R}QUERY" "$C_BOLD"
+  if ! view_empty vlock "(no row-lock waits)"; then
+    while IFS=$'\x1f' read -r depth pid st xs lock rel qry; do
+      [[ -n $pid ]] || continue
+      is_uint "$depth" || continue
+      ind=""
+      if (( depth > 0 )); then printf -v ind '%*s' $(( (depth - 1) * 2 )) ''; ind+="+- "; fi
+      pidtxt="$ind$pid"
+      fmt_dur "$xs"; xf=$R
+      CV=("$pidtxt" "$st" "$xf" "$lock" "$rel"); fmt_cells
+      fln "${R}${qry:0:qw}" || return 0
+    done <<< "${SEC[vlock]}"
+  fi
+  fln "Metadata lock waits (sys.schema_table_lock_waits)" "$C_BOLD" || return 0
+  if [[ -n ${SECERR[vmdl]:-} ]]; then
+    fln "  n/a: ${SECERR[vmdl]:0:$(( RW - 10 ))}"
+  elif [[ -z ${SEC[vmdl]:-} ]]; then
+    fln "  (none)"
+  else
+    local wp bp obj lk q
+    CW=(8 8 28 28); CA=(r r l l)
+    CV=(WAITER BLOCKER OBJECT LOCKS); fmt_cells; fln "${R}WAITING QUERY" "$C_BOLD" || return 0
+    while IFS=$'\x1f' read -r wp bp obj lk q; do
+      [[ -n $wp ]] || continue
+      CV=("$wp" "$bp" "$obj" "$lk"); fmt_cells
+      fln "${R}${q:0:$(( RW - 80 > 10 ? RW - 80 : 10 ))}" || return 0
+    done <<< "${SEC[vmdl]}"
+  fi
+}
+
+# Tables: size, fragmentation (free space inside the tablespace file) and cumulative row operations
+render_tables() {
+  LEFT=$1
+  local name rws data idx free pct rd wr mk exp
+  exp=${VAR[information_schema_stats_expiry]:-?}
+  CW=(34 11 9 9 9 8 11 11); CA=(l r r r r r r r)
+  CV=(TABLE ROWS~ DATA INDEX FREE "FREE%" READS WRITES); fmt_cells; fln "$R" "$C_BOLD"
+  view_empty vtab "(no tables visible: information_schema only lists tables the account has a privilege on, e.g. SELECT)" && return 0
+  while IFS=$'\x1f' read -r name rws data idx free pct rd wr; do
+    [[ -n $name ]] || continue
+    mk=""
+    if is_uint "$data" && is_uint "$idx" && is_uint "$free" && is_num "$pct" && (( data + idx + free >= 104857600 )); then
+      level_of "${pct%%.*}" "$FRAG_WARN" "$FRAG_CRIT"
+      case $LV in 1) mk="!" ;; 2) mk="!!" ;; esac
+    fi
+    fmt_cnt "$rws"; local c1=$R
+    fmt_bytes "$data"; local c2=$R
+    fmt_bytes "$idx"; local c3=$R
+    fmt_bytes "$free"; local c4=$R
+    fmt_cnt "$rd"; local c5=$R
+    fmt_cnt "$wr"; local c6=$R
+    CV=("$name" "$c1" "$c2" "$c3" "$c4" "${pct}%${mk}" "$c5" "$c6"); fmt_cells
+    flm "$R" || break
+  done <<< "${SEC[vtab]}"
+  fln "  (ROWS and sizes come from information_schema, cached for information_schema_stats_expiry=${exp}s; READS/WRITES count row operations since the server started)" || true
+}
+
+# Repl/Binlog: replica channels, connected replicas, binary logs
+render_repl() {
+  LEFT=$1
+  local -a f
+  local ch st host port io sql lag spos epos err mk lagt
+  fln "Replica channels (this server replicates from a source)" "$C_BOLD"
+  CW=(12 10 22 5 5 8 24 12); CA=(l l l l l r l r)
+  CV=(CHANNEL STATE SOURCE IO SQL LAG "SOURCE LOG" "EXEC POS"); fmt_cells; fln "${R}LAST ERROR" "$C_BOLD"
+  if [[ -n ${SECERR[replst]:-} ]]; then
+    fln "  n/a: ${SECERR[replst]:0:$(( RW - 10 ))}"
+  elif [[ -z ${SEC[replst]:-} ]]; then
+    fln "  (not a replica)"
+  else
+    while IFS=$'\x1f' read -r -a f; do
+      (( ${#f[@]} >= 12 )) || continue
+      st=${f[0]:-}; host=${f[1]}; port=${f[3]:-}; io=${f[10]}; sql=${f[11]}; lag=${f[32]:-}
+      spos="${f[5]:-}:${f[6]:-}"; epos=${f[21]:-}; ch=${f[55]:-}
+      err=${f[37]:-}; [[ -n $err ]] || err=${f[35]:-}
+      mk=""
+      if [[ $io != Yes || $sql != Yes ]]; then mk="!!"
+      elif is_uint "$lag"; then level_of "$lag" "$REPL_LAG_WARN" "$REPL_LAG_CRIT"; case $LV in 1) mk="!" ;; 2) mk="!!" ;; esac
+      fi
+      if is_uint "$lag"; then fmt_lag "$lag"; lagt="$R"; else lagt="n/a"; fi
+      CV=("${ch:--}" "${st:0:10}" "${host}:${port}" "$io" "$sql" "${lagt}${mk}" "$spos" "$epos"); fmt_cells
+      flm "${R}${err}" || break
+    done <<< "${SEC[replst]}"
+  fi
+  fln "Connected replicas (this server is a source)" "$C_BOLD"
+  CW=(8 12 22 8); CA=(r l l r)
+  CV=(ID USER HOST "TIME(s)"); fmt_cells; fln "${R}STATE" "$C_BOLD"
+  if ! view_empty vdump "(none)"; then
+    local id usr hst tm stt
+    while IFS=$'\x1f' read -r id usr hst tm stt; do
+      [[ -n $id ]] || continue
+      CV=("$id" "$usr" "$hst" "$tm"); fmt_cells
+      fln "${R}${stt}" || break
+    done <<< "${SEC[vdump]}"
+  fi
+  fln "Binary log" "$C_BOLD"
+  if (( ! HAS_BINLOG )); then
+    fln "  binary logging is off (log_bin = OFF)"
+  else
+    if [[ -n ${SECERR[vmst]:-} ]]; then
+      fln "  n/a: ${SECERR[vmst]:0:$(( RW - 10 ))}"
+    elif [[ -n ${SEC[vmst]:-} ]]; then
+      local file pos _d1 _d2 gtid
+      IFS=$'\x1f' read -r file pos _d1 _d2 gtid <<< "${SEC[vmst]}"
+      gtid=${gtid//\\n/ }
+      fln "  current ${file}:${pos}   executed GTIDs: ${gtid:-(none)}"
+    fi
+    if sec_ok vgtid; then
+      local gm bf sb fx ex
+      IFS=$'\x1f' read -r gm bf sb fx ex <<< "${SEC[vgtid]}"
+      fln "  gtid_mode=$gm  binlog_format=$bf  sync_binlog=$sb  innodb_flush_log_at_trx_commit=$fx  expire=${ex}s"
+    fi
+    if sec_ok vbl; then
+      local bn bs n=0 tot=0 shown=0 lines=""
+      while IFS=$'\x1f' read -r bn bs _d1; do
+        [[ -n $bn ]] || continue
+        is_uint "$bs" || continue
+        n=$(( n + 1 )); tot=$(( tot + bs ))
+        lines="$bn $bs"$'\n'"$lines"
+      done <<< "${SEC[vbl]}"
+      fmt_bytes "$tot"
+      fln "  $n files, $R in total (newest first)"
+      while IFS=' ' read -r bn bs; do
+        [[ -n $bn ]] || continue
+        (( shown >= 8 )) && break
+        fmt_bytes "$bs"
+        fln "    $bn  $R" || break
+        shown=$(( shown + 1 ))
+      done <<< "$lines"
+    fi
+  fi
+}
+
+
+# TopSQL: interval delta of the statement digests (performance_schema.events_statements_summary_by_digest)
+render_topsql() {
+  LEFT=$1
+  local u q dc dt dr db f dtc avgc k txt qw e
+  CW=(8 11 9 10 9); CA=(r r r r r)
+  qw=$(( RW - 47 - ${#CW[@]} )); (( qw < 10 )) && qw=10
+  CV=(CALLS "TIME(ms)" "AVG(ms)" "ROWS_EXAM" "ROWS_SENT"); fmt_cells
+  if (( TS_READY )); then fln "${R}QUERY (delta over last ${TS_SPAN}s)" "$C_BOLD"; else fln "${R}QUERY" "$C_BOLD"; fi
+  e=${SECERR[vts]:-${SECERR[vtst]:-}}
+  if [[ -n $e ]]; then
+    fln "  The statement digest table is not available."
+    fln "  It needs performance_schema = ON and SELECT on performance_schema.*"
+    fln "  Server said: ${e:0:$(( RW - 16 ))}"
+    return 0
+  fi
+  (( CONNECTED )) || return 0
+  if (( ! TS_READY )); then
+    fln "  collecting baseline... the first delta appears after the next refresh"
+    return 0
+  fi
+  if [[ -z $TS_TOP ]]; then
+    fln "  (no statements ran in the last ${TS_SPAN}s)"
+    return 0
+  fi
+  while IFS=$'\x1f' read -r u q dc dt dr db; do
+    [[ -n $u ]] || continue
+    f=${dt#*.}
+    dtc=$(( 10#${dt%%.*} * 100 + 10#${f:0:2} ))
+    if (( dc > 0 )); then avgc=$(( dtc / dc )); else avgc=0; fi
+    fmt_cnt "$dc"; local c1=$R
+    fmt_centi "$dtc"; local c2=$R
+    fmt_centi "$avgc"; local c3=$R
+    fmt_cnt "$dr"; local c4=$R
+    fmt_cnt "$db"; local c5=$R
+    k="$u:$q"; txt=${QTEXT[$k]:-"(loading...)"}
+    CV=("$c1" "$c2" "$c3" "$c4" "$c5"); fmt_cells
+    [[ $u == - ]] && u=""
+    fln "${R}${u:+[$u] }${txt:0:qw}" || break
+  done <<< "$TS_TOP"
+}
+
+
+# Size/Disk: sizes of the schemas / tables, filesystems of data / binlog / tmp and external tablespaces
+render_size() {
+  LEFT=$1
+  local name a b c d e k tot free n pct ut mk
+  if [[ -n ${SECERR[vsz1]:-} ]]; then fln "  ${SECERR[vsz1]}"; return 0; fi
+  if [[ -z ${SEC[vsz1]:-} ]]; then
+    (( CONNECTED )) && fln "  collecting..."
+    return 0
+  fi
+  now_ms
+  IFS=$'\x1f' read -r tot free n <<< "${SEC[vsz1]}"
+  fmt_bytes "$tot"; a=$R; fmt_bytes "$free"; b=$R
+  fln "${DB_NAME:-All user schemas}: $a in $n tables, free space inside tablespaces $b   (refreshed $(( NOW_S - SIZE_LAST ))s ago, every ${SLOW_PERIOD}s)" "$C_BOLD"
+
+  CW=(14 30 9 8 20); CA=(l l r r r)
+  CV=(NAME LOCATION SIZE "USE%" "FS USED/TOTAL"); fmt_cells; fln "$R" "$C_BOLD"
+  for k in "${FSKEYS[@]}"; do
+    [[ -n ${FSPATH[$k]:-} ]] || continue
+    case ${FSOK[$k]:-} in
+      ok)
+        if [[ -n ${FSSAME[$k]:-} ]]; then pct="(=${FSSAME[$k]})"; ut="-"
+        else
+          pct="${FSP[$k]}%${MK[${k}_fs]:-}"
+          fmt_bytes "${FSU[$k]}"; c=$R; fmt_bytes "$(( FSU[$k] + FSA[$k] ))"; d=$R
+          ut="$c/$d"
+        fi ;;
+      *) pct="ERR"; ut="-" ;;
+    esac
+    CV=("$k" "${FSPATH[$k]}" "" "$pct" "$ut"); fmt_cells
+    flm "$R" || break
+  done
+  for name in "${TBS_NAMES[@]+"${TBS_NAMES[@]}"}"; do
+    if [[ -n ${TBS_PCT[$name]:-} ]]; then
+      pct="${TBS_PCT[$name]}%${TBS_MARK[$name]:-}"
+      fmt_bytes "${TBS_USED[$name]}"; c=$R; fmt_bytes "${TBS_TOT[$name]}"; d=$R
+      ut="$c/$d"
+    else
+      pct="ERR"; ut="-"
+    fi
+    CV=("ts:$name" "${TBS_LOC[$name]:--}" "" "$pct" "$ut"); fmt_cells
+    flm "$R" || break
+  done
+
+  CW=(24 8 11 11 11); CA=(l r r r r)
+  CV=(SCHEMA TABLES DATA INDEXES FREE); fmt_cells; fln "$R" "$C_BOLD"
+  while IFS=$'\x1f' read -r name a b c d; do
+    [[ -n $name ]] || continue
+    fmt_bytes "$b"; local s1=$R
+    fmt_bytes "$c"; local s2=$R
+    fmt_bytes "$d"; local s3=$R
+    CV=("$name" "$a" "$s1" "$s2" "$s3"); fmt_cells
+    fln "$R" || break
+  done <<< "${SEC[vsz2]:-}"
+
+  CW=(40 11 11 11 11); CA=(l r r r r)
+  CV=("TOP TABLES" TOTAL DATA INDEXES FREE); fmt_cells; fln "$R" "$C_BOLD"
+  while IFS=$'\x1f' read -r name a b c d; do
+    [[ -n $name ]] || continue
+    fmt_bytes "$a"; local t1=$R
+    fmt_bytes "$b"; local t2=$R
+    fmt_bytes "$c"; local t3=$R
+    fmt_bytes "$d"; local t4=$R
+    CV=("$name" "$t1" "$t2" "$t3" "$t4"); fmt_cells
+    fln "$R" || break
+  done <<< "${SEC[vsz3]:-}"
+}
+
+# Sort / filter / full query
+cycle_sort() {
+  local name
+  sort_names "$VIEW"
+  if (( ${#SNAMES[@]} == 0 )); then set_status "this view has no sortable columns"; NEED_DRAW=1; return 0; fi
+  SORT_IDX[$VIEW]=$(( (${SORT_IDX[$VIEW]:-0} + 1) % ${#SNAMES[@]} ))
+  name=${SNAMES[${SORT_IDX[$VIEW]}]}
+  case $name in
+    id|state|user|host|name) SORT_DESC[$VIEW]=0 ;;
+    *) SORT_DESC[$VIEW]=1 ;;
+  esac
+  resort_or_refresh
+}
+
+# TopSQL only re-sorts the delta it already has; the other views are queried again
+resort_or_refresh() {
+  if [[ $VIEW == 5 ]]; then ts_prepare; NEED_DRAW=1; else NEED_VIEW=1; fi
+}
+
+reverse_sort() {
+  sort_names "$VIEW"
+  if (( ${#SNAMES[@]} == 0 )); then set_status "this view has no sortable columns"; NEED_DRAW=1; return 0; fi
+  SORT_DESC[$VIEW]=$(( 1 - ${SORT_DESC[$VIEW]:-1} ))
+  resort_or_refresh
+}
+
+prompt_filter() {
+  case $VIEW in
+    1|3) ;;
+    *) set_status "filter applies to the Sessions and Tables views"; NEED_DRAW=1; return 0 ;;
+  esac
+  prompt_line "filter (empty = clear): "
+  FILTER=$REPLY_LINE
+  NEED_VIEW=1
+}
+
+# v: enter a session ID -> show its full statement in less (performance_schema keeps at most
+# performance_schema_max_sql_text_length bytes, 1024 by default); the screen is restored when it is closed
+show_query() {
+  local id sql text meta=""
+  prompt_line "ID: "
+  id=$REPLY_LINE
+  NEED_DRAW=1
+  if ! is_uint "$id"; then set_status "invalid ID"; return 0; fi
+  if (( ! CONNECTED )); then set_status "not connected"; return 0; fi
+  id=$(( 10#$id ))
+  sql="SELECT '__MYTOP_S_vqm';
+SELECT t.PROCESSLIST_ID, IFNULL(t.PROCESSLIST_USER, ''), IFNULL(t.PROCESSLIST_DB, ''), IFNULL(t.PROCESSLIST_HOST, ''),
+       IFNULL(t.PROCESSLIST_COMMAND, ''), IFNULL(t.PROCESSLIST_STATE, ''), IFNULL(t.PROCESSLIST_TIME, ''),
+       IFNULL(CAST(x.trx_started AS CHAR), '-')
+FROM performance_schema.threads t
+LEFT JOIN information_schema.INNODB_TRX x ON x.trx_mysql_thread_id = t.PROCESSLIST_ID
+WHERE t.PROCESSLIST_ID = $id;
+SELECT '__MYTOP_S_vq';
+SELECT REPLACE(REPLACE(REPLACE(IFNULL(COALESCE(t.PROCESSLIST_INFO, e.SQL_TEXT), ''), CHAR(13), ''), CHAR(10), CHAR(1)), CHAR(9), '    ')
+FROM performance_schema.threads t
+LEFT JOIN performance_schema.events_statements_current e ON e.THREAD_ID = t.THREAD_ID
+WHERE t.PROCESSLIST_ID = $id;
+"
+  if ! db_exec "$sql"; then on_db_failure; return 0; fi
+  if [[ -z ${SEC[vqm]:-} ]]; then set_status "no such session: $id"; return 0; fi
+  local mid musr mdb mhost mcmd mst mtm mtrx
+  IFS=$'\x1f' read -r mid musr mdb mhost mcmd mst mtm mtrx <<< "${SEC[vqm]}"
+  meta="ID $mid  user $musr  db ${mdb:--}  host $mhost
+command $mcmd  state ${mst:--}  time ${mtm}s
+trx_started $mtrx
+------------------------------------------------------------------------"
+  text=${SEC[vq]:-}
+  text=${text//\\\\/\\}
+  text=${text//$'\x01'/$'\n'}
+  if command -v less >/dev/null 2>&1; then
+    printf '%s\e[2J' "$T_HOME"          # less -X does not clear the screen, so clear it first
+    printf '%s\n%s\n' "$meta" "$text" | less -X
+    printf '%s' "$T_CIVIS"
+  else
+    set_status "less not found"
+  fi
 }
 
 
@@ -1381,14 +2049,19 @@ render_list() {
   local n=$1
   case $VIEW in
     1) render_sessions "$n" ;;
-    *) fl "  (view $VIEW is not implemented yet)" ;;
+    2) render_locks "$n" ;;
+    3) render_tables "$n" ;;
+    4) render_repl "$n" ;;
+    5) render_topsql "$n" ;;
+    6) render_size "$n" ;;
+    *) fl "  (unknown view $VIEW)" ;;
   esac
 }
 
 render_keys() {
   local s idle="off"
   (( SHOW_IDLE )) && idle="on"
-  s="q:quit i:idle($idle) +/-:intv p:pause t:compact h:help"
+  s="q:quit 1-6:view s/S:sort f:filter v:query i:idle($idle) +/-:intv p:pause t:compact h:help"
   if [[ -n $STATUS_MSG ]]; then s=$STATUS_MSG
   elif (( ! CONNECTED )) && [[ -n $DB_ERR ]]; then s="MySQL: ${DB_ERR}"
   fi
@@ -1436,6 +2109,10 @@ show_help() {
     "mytop ${MYTOP_VERSION} - help"
     ""
     "  q        quit"
+    "  1-6      switch view: 1 Sessions, 2 Locks, 3 Tables, 4 Repl/Binlog, 5 TopSQL, 6 Size/Disk"
+    "  s / S    cycle sort column / reverse direction (Sessions, Tables, TopSQL)"
+    "  f        filter (Sessions: user/host/state/db, Tables: name substring); empty input clears it"
+    "  v        enter a session ID -> show its statement in less"
     "  p        pause / resume"
     "  + / -    increase / decrease the refresh interval (1-60 s)"
     "  i        toggle idle sessions (Sessions view)"
@@ -1489,8 +2166,13 @@ on_key() {
       (( INTERVAL > 1 )) && INTERVAL=$(( INTERVAL - 1 ))
       NEED_DRAW=1 ;;
     i|I) SHOW_IDLE=$(( 1 - SHOW_IDLE )); if [[ $VIEW == 1 ]]; then NEED_VIEW=1; else NEED_DRAW=1; fi ;;
+    s) cycle_sort ;;
+    S) reverse_sort ;;
+    f|F) prompt_filter ;;
+    v|V) show_query ;;
     t|T) COMPACT=$(( 1 - COMPACT )); NEED_DRAW=1 ;;
     h|H) show_help; NEED_DRAW=1 ;;
+    [1-6]) VIEW=$k; [[ $k == 5 ]] && ts_reset; NEED_VIEW=1 ;;
     $'\e') IFS= read -rsn2 -t 0.01 _ || true ;;      # ignore escape sequences such as arrow keys
   esac
 }
