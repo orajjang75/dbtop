@@ -362,6 +362,81 @@ GRANT SELECT ON sys.* TO 'mon'@'localhost';        -- Locks 뷰의 metadata lock
 
 테스트: `tests/mytop_test.sh [8.0|8.4]`(Docker 필요)가 idle-in-tx, 행 잠금 체인, 여섯 개 뷰, 제한 권한 계정, 읽기 전용 세션을 확인합니다.
 
+## Oracle 모니터링 (oratop.sh)
+
+`pgtop.sh`의 Oracle Database 19c 이상 버전입니다. 화면 구성, 갱신, 경고, 로그 방식은 같고 DB 쪽만 다릅니다(`sqlplus`를
+`coproc`으로 상주시킵니다). DB 서버 로컬에서만 동작하고, **SELECT 문만** 보냅니다(`sqlplus -R 3` 제한 모드라 `HOST`, `SPOOL`,
+`@스크립트`도 쓸 수 없습니다). 라이선스가 필요한 진단·튜닝 팩 객체(ASH, AWR, `DBA_HIST_*`)는 쓰지 않습니다.
+
+```bash
+./oratop.sh                                    # oracle OS 계정에서: / AS SYSDBA (OS 인증)
+export ORACLE_PWD='...'                        # 이름 있는 계정은 이 변수를 쓰거나 터미널에서 묻습니다 (명령행에는 두지 않습니다)
+./oratop.sh -u mon -c //localhost:1521/pdb1    # PDB에 일반 계정으로
+./oratop.sh -u mon -c //localhost:1521/pdb1 -b -n 3 > out.txt
+```
+
+| 옵션 | 기본값 | 설명 |
+|---|---|---|
+| `-u` | `/` | 접속 사용자. `/`는 OS 인증 |
+| `-r` | 없음 | `AS` 역할: `sysdba`, `sysoper`, `sysbackup`, `sysdg`, `syskm`. `-u /`에 `-c`가 없으면 `sysdba` |
+| `-c` | `$ORACLE_SID` 로컬 인스턴스 | 접속 식별자(`//localhost:1521/pdb1` 또는 tnsnames 별칭) |
+| `-d` | 전체 | Tables/Size 뷰에서 볼 소유자(생략하면 Oracle 제공 스키마를 뺀 모든 스키마) |
+| `-V` | `1` | 시작 뷰(1-6). batch 모드는 이 뷰를 출력합니다 |
+| `-i`, `-l`, `-b`, `-n` | pgtop과 동일 | 갱신 주기, 로그 파일(`~/.oratop/oratop.log`), batch 모드 |
+
+설정 파일은 `~/.oratoprc`(`KEY=VALUE`)이고 임계치 키는 pgtop과 같습니다(`TBS_WARN`/`TBS_CRIT`, `FRA_WARN`/`FRA_CRIT`,
+`ARCH_PEND_WARN`/`ARCH_PEND_CRIT`, `STALE_WARN`/`STALE_CRIT`가 추가됨). 비밀번호는 설정 파일 키가 아닙니다.
+
+**필요한 권한**: `CREATE SESSION`, `SELECT_CATALOG_ROLE` (V$와 DBA_ 뷰 조회). 데이터는 읽지 않습니다.
+
+```sql
+CREATE USER mon IDENTIFIED BY "...";
+GRANT CREATE SESSION, SELECT_CATALOG_ROLE TO mon;
+```
+
+DB가 이 서버에서 돌고 있는지는 `V$INSTANCE.HOST_NAME`과 이 서버의 호스트명을 비교해서 확인합니다(다르면 종료).
+CDB 루트에 접속하면 모든 PDB의 세션이 보이므로, 한 PDB만 보려면 `-c`로 그 PDB 서비스에 접속하세요.
+
+요약 줄은 Host, Net, Disk, Sess, Xact, Rows, I/O, Repl입니다.
+
+| 줄 | 내용 |
+|---|---|
+| Disk | data / redo / arch 디렉터리의 파일시스템 사용률과 증가 속도, 아카이브 대기 중인 redo 그룹 수(`pending`), 복구 영역(FRA) 파일시스템과 **quota 사용률**(회수 가능 공간 제외) |
+| Sess | 사용자 세션 수, `PROCESSES` 대비 프로세스 수, active/inactive, **idle-tx**(트랜잭션을 연 채 INACTIVE), blocked, 가장 오래된 트랜잭션 |
+| Xact | **aas**(평균 활성 세션 = DB time/초, `cpu`는 그중 DB CPU), commit/rollback, execute, hard parse, deadlock, 디스크 정렬 |
+| Rows | logical/physical read, table scan으로 읽은 행, rowid 접근, 변경된 블록 |
+| I/O | 버퍼 캐시 hit %(구간값), 읽기/쓰기 바이트와 IOPS, 평균 읽기 시간(`db file sequential/scattered read`), redo, `log file sync` 평균 |
+| Repl | 대기(standby)면 apply/transport lag, primary면 standby를 가리키는 archive destination 상태(`ERROR`는 CRIT) |
+
+테이블스페이스 사용률(최대 크기 기준, autoextend 포함)은 30초마다 확인해 경고합니다(UNDO는 표시만 하고 경고하지 않습니다).
+
+### 뷰와 키
+
+| 키 | 뷰 | 내용 |
+|---|---|---|
+| `1` | Sessions | 맨 위에 **Top 5 대기 이벤트**(`DB CPU` 포함: 이벤트, 총 대기 수, 시간, 평균 ms, 비율, 대기 클래스). 아래는 세션 목록: SID, SPID, USERNAME, PROGRAM, SRV, SERVICE, PGA, SQLID, BLKBY, OPN, E/T, XACT, STA(`ACT`/`INA`/`ITX`=idle-tx), STE(`CPU`/`WAI`), WAIT_CLASS, EVENT, W/T, 마지막에 SQL 텍스트. 터미널 폭이 좁으면 우선순위가 낮은 열부터 줄입니다 |
+| `2` | Locks | `V$SESSION.BLOCKING_SESSION` 기반 블로킹 트리(최상위 blocker부터 들여쓰기, 대기 이벤트·대기 시간·대상 객체·SQL)와 열린 트랜잭션 목록(나이, undo 사용량) |
+| `3` | Tables | 테이블 크기, 통계의 행 수, 마지막 통계 수집 이후 변경량(`MODS`, `MOD%`)과 통계 나이. 행 수 1000 이상이고 `MOD%`가 10%/50% 이상이면 `!`/`!!` (오래된 통계 신호) |
+| `4` | Redo/DG | redo 그룹(상태, 아카이브 여부)과 시간당 로그 스위치 수, archive destination(상태, 오류, 갭), Data Guard 지연·프로세스, 복구 영역 사용량 |
+| `5` | TopSQL | `V$SQLSTATS`의 **구간 delta** 상위 N(실행 수, 경과 시간, 평균, CPU, buffer gets, disk reads, 행). 정렬: 경과 시간 / 실행 수 / 평균 / CPU / gets / reads. oratop 자신의 문장은 `/*oratop*/` 표식으로 제외 |
+| `6` | Size/Disk | 데이터파일·임시파일·redo 크기, data/redo/arch/FRA 파일시스템, 테이블스페이스 사용률, 소유자별·세그먼트별 크기 상위 10. 30초에 한 번만 조회 |
+
+`e`는 Top 5 대기 이벤트를 인스턴스 시작 이후 누적 `(C)`과 직전 주기 이후 구간값 `(I)` 사이에서 바꿉니다(기본 누적).
+`s`/`S` 정렬 순환·반전, `f` 필터(Sessions: 사용자/프로그램/머신/서비스/sql_id/상태, Tables: 이름), `v` SID를 입력하면 그 세션의 SQL 전체를
+`less`로 표시, `i` 유휴 세션 토글, `b` 백그라운드 세션 토글, `+` `-` `p` `t` `h` `q`는 pgtop과 같습니다.
+
+주의할 점:
+- Tables/Size 뷰와 테이블스페이스 경고는 `DBA_` 뷰를 읽습니다. `SELECT_CATALOG_ROLE`이 없으면 시작할 때 경고하고 해당 화면은 비어 있습니다.
+- `MODS`는 `DBA_TAB_MODIFICATIONS`에서 오는데, 데이터베이스가 약 15분마다 디스크로 내려쓰는 값이라 최신이 아닐 수 있습니다.
+- 현재 인스턴스의 `V$` 뷰만 봅니다(RAC의 다른 인스턴스는 보지 않습니다). ASM 경로(`+DATA/...`)의 파일시스템 사용률은 표시하지 않습니다(`n/a`).
+- 비밀번호에는 큰따옴표와 줄바꿈을 쓸 수 없습니다.
+- Oracle 19.9(단일 인스턴스, non-CDB, Linux 컨테이너)에서 확인했고 NOARCHIVELOG/ARCHIVELOG 양쪽을 봤습니다. 확인하지 못한 것:
+  CDB/PDB 접속, RAC, 실제 Data Guard(standby 쪽 지연 계산, primary의 standby 목적지), ASM, OS 인증(`-u /`), FRA 파일시스템 사용률 경고.
+- 테스트는 oratop을 DB 컨테이너와 네트워크·PID 네임스페이스를 공유하는 Rocky Linux 8 클라이언트 컨테이너(Instant Client)에서 실행합니다
+  (Oracle Linux 7 이미지의 bash가 4.2라서).
+
+테스트: `tests/oratop_test.sh`(Docker 필요)가 idle-in-tx, 행 잠금 체인, 여섯 개 뷰와 Top 5 대기 이벤트, 제한 권한 계정, 로컬 DB 확인을 확인합니다.
+
 ## 안전장치
 
 - 모든 세션은 `default_transaction_read_only=on`, `statement_timeout=5000`, `lock_timeout=1000`, `application_name=pgtop`으로 실행됩니다.
